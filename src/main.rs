@@ -66,11 +66,11 @@ fn main() {
 
     let (tx, rx) = async_channel::unbounded();
     let tray = VerTray {
-        tx,
+        tx: tx.clone(),
         entries: Default::default(),
     };
     match tray.spawn() {
-        Ok(handle) => ver::tray::attach_handle(handle),
+        Ok(handle) => ver::tray::attach_handle(handle, tx),
         Err(e) => {
             eprintln!("Warning: StatusNotifierItem system tray unavailable: {}", e);
         }
@@ -115,6 +115,13 @@ fn main() {
                 TrayMessage::Quit => {
                     app_clone.quit();
                 }
+                TrayMessage::Unavailable => {
+                    if let Some(window) = app_clone.windows().into_iter().find(|window| {
+                        window.is::<libadwaita::ApplicationWindow>() && !window.is_visible()
+                    }) {
+                        window.present();
+                    }
+                }
             }
         }
     });
@@ -128,10 +135,17 @@ fn main() {
             window.present();
             return;
         }
-        let config = load_config().unwrap_or_default();
+        // A file that fails to load is protected from later saves by the storage layer.
+        let config = load_config().unwrap_or_else(|error| {
+            eprintln!("Could not load configuration: {:#}", error);
+            Default::default()
+        });
         apply_theme(&config.theme);
 
-        let connections = load_connections().unwrap_or_default();
+        let connections = load_connections().unwrap_or_else(|error| {
+            eprintln!("Could not load connections: {:#}", error);
+            Default::default()
+        });
         let window = MainWindow::build_ui(app, connections, config);
         window.present();
     });

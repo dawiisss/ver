@@ -5,10 +5,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use super::sidebar::set_row_active_badge;
 use super::window::AppWindowState;
-use crate::launcher;
+use crate::launcher::{self, SshTunnel};
 use crate::models::{Connection, Protocol};
 use crate::storage;
 use crate::tray;
@@ -21,12 +22,41 @@ pub struct ActiveSession {
     pub log_buffer: gtk::TextBuffer,
     pub is_running: Arc<AtomicBool>,
     /// SSH tunnel the viewer connects through, closed when the session ends.
-    pub tunnel: Arc<Mutex<Option<std::process::Child>>>,
+    tunnel: Arc<Mutex<Option<SshTunnel>>>,
 }
 
-fn close_tunnel(tunnel: &Mutex<Option<std::process::Child>>) {
-    if let Some(child) = tunnel.lock().unwrap().take() {
-        std::thread::spawn(move || launcher::close_tunnel(child));
+fn close_tunnel(tunnel: &Mutex<Option<SshTunnel>>) {
+    let mut active = tunnel.lock().unwrap();
+    drop(active.take());
+}
+
+pub(crate) struct PendingTunnel {
+    cancelled: Arc<AtomicBool>,
+    worker: JoinHandle<Result<SshTunnel, String>>,
+}
+
+impl PendingTunnel {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    fn finish(self) -> Result<SshTunnel, String> {
+        self.worker
+            .join()
+            .map_err(|_| "The SSH tunnel worker stopped unexpectedly".to_string())?
+    }
+}
+
+pub(crate) fn shutdown_tunnels(state: &mut AppWindowState) {
+    // Cancel every launch before waiting for any of the workers.
+    for pending in state.pending_tunnels.values() {
+        pending.cancel();
+    }
+    for (_, pending) in state.pending_tunnels.drain() {
+        drop(pending.finish());
+    }
+    for session in state.active_sessions.values() {
+        close_tunnel(&session.tunnel);
     }
 }
 
@@ -215,7 +245,7 @@ pub fn show_external_session(
 #[allow(clippy::too_many_arguments)]
 pub fn track_external_session(
     mut child: std::process::Child,
-    mut tunnel: Option<std::process::Child>,
+    mut tunnel: Option<SshTunnel>,
     conn: Connection,
     state: Rc<RefCell<AppWindowState>>,
     list_box: &gtk::ListBox,
@@ -232,7 +262,7 @@ pub fn track_external_session(
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let tunnel_stderr = tunnel.as_mut().and_then(|t| t.stderr.take());
+    let tunnel_stderr = tunnel.as_mut().and_then(SshTunnel::take_stderr);
     let child_arc = Arc::new(Mutex::new(Some(child)));
     let tunnel_arc = Arc::new(Mutex::new(tunnel));
 
@@ -250,6 +280,7 @@ pub fn track_external_session(
         .active_sessions
         .insert(conn_id.clone(), active_session);
 
+    record_saved_launch(&state.borrow(), &conn_id, toast_overlay);
     set_row_active_badge(list_box, &conn_id, true);
 
     let (tx, rx) = async_channel::bounded::<ExternalSessionEvent>(256);
@@ -363,6 +394,22 @@ pub fn track_external_session(
     show_external_session(container, stack, state, list_box, &conn_id);
 }
 
+fn record_saved_launch(state: &AppWindowState, id: &str, toast_overlay: &adw::ToastOverlay) {
+    if !state.connections.iter().any(|conn| conn.id == id) {
+        return;
+    }
+    let result = storage::update_config(&mut state.config.borrow_mut(), |config| {
+        config.record_recent(id);
+    });
+    match result {
+        Ok(()) => tray::update_launch_menu(&state.config.borrow(), &state.connections),
+        Err(error) => toast_overlay.add_toast(adw::Toast::new(&format!(
+            "Could not save last connection: {:#}",
+            error
+        ))),
+    }
+}
+
 pub fn launch_session(
     conn: Connection,
     pass: String,
@@ -381,17 +428,12 @@ pub fn launch_session(
         return;
     }
 
-    let mut config = state.borrow().config.clone();
-    config.record_recent(&conn.id);
-    match storage::save_config(&config) {
-        Ok(()) => {
-            tray::update_launch_menu(&config, &state.borrow().connections);
-            state.borrow_mut().config = config;
-        }
-        Err(error) => toast_overlay.add_toast(adw::Toast::new(&format!(
-            "Could not save last connection: {:#}",
-            error
-        ))),
+    if state.borrow().pending_tunnels.contains_key(&conn.id) {
+        toast_overlay.add_toast(adw::Toast::new(&format!(
+            "The SSH tunnel for '{}' is still opening",
+            conn.name
+        )));
+        return;
     }
 
     if conn.uses_ssh_tunnel() {
@@ -438,13 +480,6 @@ fn launch_through_tunnel(
     stack: &gtk::Stack,
     container: &gtk::Box,
 ) {
-    if !state.borrow_mut().pending_tunnels.insert(conn.id.clone()) {
-        toast_overlay.add_toast(adw::Toast::new(&format!(
-            "The SSH tunnel for '{}' is still opening",
-            conn.name
-        )));
-        return;
-    }
     toast_overlay.add_toast(adw::Toast::new(&format!(
         "Opening SSH tunnel through {}…",
         conn.advanced_settings.ssh_tunnel_host.trim()
@@ -452,31 +487,50 @@ fn launch_through_tunnel(
 
     let (tx, rx) = async_channel::bounded(1);
     let tunnel_conn = conn.clone();
-    std::thread::spawn(move || {
-        let _ = tx.send_blocking(launcher::open_ssh_tunnel(&tunnel_conn));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_cancelled = cancelled.clone();
+    let worker = std::thread::spawn(move || {
+        let result = launcher::open_ssh_tunnel_cancellable(&tunnel_conn, &worker_cancelled);
+        let _ = tx.try_send(());
+        result
     });
+    state
+        .borrow_mut()
+        .pending_tunnels
+        .insert(conn.id.clone(), PendingTunnel { cancelled, worker });
 
     let toast_overlay = toast_overlay.clone();
     let list_box = list_box.clone();
     let stack = stack.clone();
     let container = container.clone();
     glib::MainContext::default().spawn_local(async move {
-        let result = rx
-            .recv()
-            .await
-            .unwrap_or_else(|_| Err("The SSH tunnel worker stopped unexpectedly".into()));
-        state.borrow_mut().pending_tunnels.remove(&conn.id);
-        let tunnel = match result {
+        let _ = rx.recv().await;
+        let Some(pending) = state.borrow_mut().pending_tunnels.remove(&conn.id) else {
+            return;
+        };
+        let tunnel = match pending.finish() {
             Ok(tunnel) => tunnel,
             Err(err) => {
                 toast_overlay.add_toast(adw::Toast::new(&format!("Connection failed: {}", err)));
                 return;
             }
         };
-        match launch_viewer(&launcher::through_tunnel(&conn, tunnel.local_port), &pass) {
+        let viewer = if matches!(conn.protocol, Protocol::Rdp | Protocol::Xrdp) {
+            launcher::launch_rdp_with_proxy(
+                &conn,
+                Some(pass.as_str()).filter(|pass| !pass.is_empty()),
+                Some(tunnel.local_port),
+            )
+        } else {
+            let mut local = conn.clone();
+            local.host = "127.0.0.1".into();
+            local.port = tunnel.local_port;
+            launch_viewer(&local, &pass)
+        };
+        match viewer {
             Ok(child) => track_external_session(
                 child,
-                Some(tunnel.child),
+                Some(tunnel),
                 conn,
                 state,
                 &list_box,
@@ -485,7 +539,7 @@ fn launch_through_tunnel(
                 &toast_overlay,
             ),
             Err(err) => {
-                std::thread::spawn(move || launcher::close_tunnel(tunnel.child));
+                drop(tunnel);
                 toast_overlay.add_toast(adw::Toast::new(&format!("Connection failed: {}", err)));
             }
         }
@@ -495,6 +549,112 @@ fn launch_through_tunnel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Requires a GTK display server"]
+    fn gtk_session_tracks_saved_launches_and_blocks_pending_profiles() {
+        use crate::models::AppConfig;
+        use std::os::unix::fs::PermissionsExt;
+
+        const CHILD: &str = "VER_TEST_SESSION_LAUNCH";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let terminal = dir.path().join("ptyxis");
+            std::fs::write(&terminal, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&terminal, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "gtk_session_tracks_saved_launches_and_blocks_pending_profiles",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("XDG_CONFIG_HOME", dir.path())
+                .env("PATH", dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        adw::init().unwrap();
+        let profile = |host: &str| Connection {
+            host: host.into(),
+            ..Connection::new_with_protocol(Protocol::Ssh)
+        };
+        let saved = profile("saved.example.test");
+        let temporary = profile("temporary.example.test");
+        // Only the terminal stub is on PATH, so the RDP viewer cannot spawn.
+        let failed = Connection {
+            host: "failed.example.test".into(),
+            ..Connection::new_with_protocol(Protocol::Rdp)
+        };
+        let pending = profile("pending.example.test");
+        let state = Rc::new(RefCell::new(AppWindowState {
+            connections: vec![saved.clone(), failed.clone(), pending.clone()],
+            selected_id: None,
+            search_query: String::new(),
+            config: Rc::new(RefCell::new(AppConfig::default())),
+            active_sessions: Default::default(),
+            host_statuses: Default::default(),
+            pending_tunnels: Default::default(),
+        }));
+        let list = gtk::ListBox::new();
+        let stack = gtk::Stack::new();
+        let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        stack.add_named(&container, Some("external_session"));
+        let overlay = adw::ToastOverlay::new();
+        let launch = |conn: &Connection| {
+            launch_session(
+                conn.clone(),
+                String::new(),
+                state.clone(),
+                &overlay,
+                &list,
+                &stack,
+                &container,
+            )
+        };
+
+        launch(&saved);
+        launch(&temporary);
+        launch(&failed);
+        // A profile can be edited to use a direct connection while its tunnel opens.
+        state.borrow_mut().pending_tunnels.insert(
+            pending.id.clone(),
+            PendingTunnel {
+                cancelled: Arc::new(AtomicBool::new(false)),
+                worker: std::thread::spawn(|| Err("test tunnel closed".into())),
+            },
+        );
+        launch(&pending);
+
+        let mut state = state.borrow_mut();
+        assert!(state.active_sessions.contains_key(&saved.id));
+        assert!(state.active_sessions.contains_key(&temporary.id));
+        assert_eq!(state.active_sessions.len(), 2);
+        assert!(state.pending_tunnels.contains_key(&pending.id));
+        let persisted = storage::load_config().unwrap();
+        assert_eq!(persisted.last_connected_id.as_ref(), Some(&saved.id));
+        assert_eq!(persisted.recent_connection_ids, [saved.id]);
+        shutdown_tunnels(&mut state);
+        for session in state.active_sessions.values() {
+            session.is_running.store(false, Ordering::SeqCst);
+            session
+                .child
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .wait()
+                .unwrap();
+        }
+    }
 
     #[test]
     fn retained_log_text_is_limited_by_characters_and_lines() {

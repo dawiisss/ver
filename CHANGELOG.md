@@ -9,12 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-03
+
 ### Security
 - Importing with *Overwrite* gives a connection a new ID when its protocol, host, port, user, RDP domain or gateway, or SSH tunnel server changes, and deletes the old saved password, so a stored password is never sent to a different server.
 - If a corrupt configuration file cannot be backed up, VER reports it and refuses to save over it instead of reporting a backup and destroying the only copy.
+- VER now protects the connection library and preferences from later writes if it loses read access to their directory. Partially unreadable libraries are backed up and their readable entries are kept.
+- Disabling RDP clipboard sharing explicitly turns it off in FreeRDP. SSH tunnels create their socket directory with owner-only permissions.
 
 ### Fixed
 - Refreshing reachability while a check is running no longer lets the older results overwrite the newer ones.
+- Restoring a backup preserves separate accounts on the same endpoint, including when only part of the backup is selected.
+- Quick Connect clears a previous destination when the new address is invalid. Recent connections record saved profiles after their viewer or terminal starts. Auto-connect can recover the most recent saved profile from older history.
+- VER blocks duplicate launches while a profile’s SSH tunnel is opening, including when the profile is edited to use a direct connection. Tunneled RDP retains the original destination for certificate checks.
+- RDP and XRDP launches pass the configured RD Gateway to FreeRDP. RDP file import reads UTF-16 files with or without a byte-order mark and reports missing destinations.
+- SSH config imports give each alias its own destination when a multi-alias host block omits `HostName`.
+- User installs put desktop files and icons under `XDG_DATA_HOME` and the executable in `~/.local/bin`. The uninstaller also removes files from the older layout.
+- Restore the main window if the system tray becomes unavailable.
 
 ## [1.6.0] - 2026-10-31
 

@@ -125,66 +125,66 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# --- Determine Target Prefixes ---
-determine_prefixes() {
-    PREFIXES=()
-
-    if [ -n "$TARGET_PREFIX" ]; then
-        PREFIXES+=("$TARGET_PREFIX")
-    elif [ "$TARGET_MODE" = "user" ]; then
-        PREFIXES+=("${XDG_DATA_HOME:-$HOME/.local}")
-    elif [ "$TARGET_MODE" = "system" ]; then
-        PREFIXES+=("/usr/local" "/usr")
-    else
-        # Auto-detect across standard locations
-        local user_p="${XDG_DATA_HOME:-$HOME/.local}"
-        local candidates=("$user_p" "/usr/local" "/usr")
-        for p in "${candidates[@]}"; do
-            if [ -f "$p/bin/${APP_NAME}" ] || [ -f "$p/share/applications/${DESKTOP_ID}.desktop" ]; then
-                PREFIXES+=("$p")
-            fi
-        done
-
-        # If nothing found by probing, default to user space and /usr/local
-        if [ ${#PREFIXES[@]} -eq 0 ]; then
-            PREFIXES=("$user_p" "/usr/local")
-        fi
-    fi
-}
-
 # --- Main Uninstallation Logic ---
 do_uninstall() {
-    determine_prefixes
-
     info "Scanning for VER installation files..."
 
+    local bin_dirs=() share_dirs=()
+    if [[ -n "$TARGET_PREFIX" ]]; then
+        bin_dirs+=("$TARGET_PREFIX/bin")
+        share_dirs+=("$TARGET_PREFIX/share")
+    else
+        if [[ "$TARGET_MODE" != system ]]; then
+            local user_prefix="$HOME/.local"
+            bin_dirs+=("$user_prefix/bin")
+            share_dirs+=("$user_prefix/share")
+            if [[ "${XDG_DATA_HOME:-}" == /* ]]; then
+                if [[ "$XDG_DATA_HOME" != "$user_prefix/share" ]]; then
+                    share_dirs+=("$XDG_DATA_HOME")
+                fi
+                # Older --user installs treated XDG_DATA_HOME as an installation prefix.
+                if [[ "$XDG_DATA_HOME" != "$user_prefix" ]]; then
+                    bin_dirs+=("$XDG_DATA_HOME/bin")
+                    share_dirs+=("$XDG_DATA_HOME/share")
+                fi
+            fi
+        fi
+        if [[ "$TARGET_MODE" != user ]]; then
+            bin_dirs+=("/usr/local/bin" "/usr/bin")
+            share_dirs+=("/usr/local/share" "/usr/share")
+        fi
+    fi
     local files_to_remove=()
     local apps_dirs_to_update=()
     local icon_dirs_to_update=()
 
-    for p in "${PREFIXES[@]}"; do
-        local bin_file="$p/bin/${APP_NAME}"
-        local desktop_file="$p/share/applications/${DESKTOP_ID}.desktop"
-        local pixmap_file="$p/share/pixmaps/${DESKTOP_ID}.png"
-        local icon_svg="$p/share/icons/hicolor/scalable/apps/${DESKTOP_ID}.svg"
-        local icon_png="$p/share/icons/hicolor/256x256/apps/${DESKTOP_ID}.png"
-
+    local bin_dir share_dir
+    for bin_dir in "${bin_dirs[@]}"; do
+        local bin_file="$bin_dir/${APP_NAME}"
         [ -f "$bin_file" ] && files_to_remove+=("$bin_file")
+    done
+    for share_dir in "${share_dirs[@]}"; do
+        local desktop_file="$share_dir/applications/${DESKTOP_ID}.desktop"
+        local pixmap_file="$share_dir/pixmaps/${DESKTOP_ID}.png"
+        local icon_svg="$share_dir/icons/hicolor/scalable/apps/${DESKTOP_ID}.svg"
+        local icon_png="$share_dir/icons/hicolor/256x256/apps/${DESKTOP_ID}.png"
+
         if [ -f "$desktop_file" ]; then
             files_to_remove+=("$desktop_file")
-            apps_dirs_to_update+=("$p/share/applications")
+            apps_dirs_to_update+=("$share_dir/applications")
         fi
         [ -f "$pixmap_file" ] && files_to_remove+=("$pixmap_file")
         if [ -f "$icon_svg" ] || [ -f "$icon_png" ]; then
             [ -f "$icon_svg" ] && files_to_remove+=("$icon_svg")
             [ -f "$icon_png" ] && files_to_remove+=("$icon_png")
-            icon_dirs_to_update+=("$p/share/icons/hicolor")
+            icon_dirs_to_update+=("$share_dir/icons/hicolor")
         fi
     done
 
-    local config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/ver"
-    local data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/ver"
-    local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/ver"
+    local config_dir="$HOME/.config/ver" data_dir="$HOME/.local/share/ver" cache_dir="$HOME/.cache/ver"
+    [[ "${XDG_CONFIG_HOME:-}" == /* ]] && config_dir="$XDG_CONFIG_HOME/ver"
+    [[ "${XDG_DATA_HOME:-}" == /* ]] && data_dir="$XDG_DATA_HOME/ver"
+    [[ "${XDG_CACHE_HOME:-}" == /* ]] && cache_dir="$XDG_CACHE_HOME/ver"
     local dirs_to_purge=()
 
     if [ "$PURGE" = true ]; then

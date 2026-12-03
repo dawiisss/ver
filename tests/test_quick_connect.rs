@@ -76,4 +76,6 @@ fn test_parse_invalid_inputs() {
     assert!(parse_quick_connect("   ", Protocol::Rdp).is_err());
     assert!(parse_quick_connect("invalid://host", Protocol::Rdp).is_err());
     assert!(parse_quick_connect("host:invalid_port", Protocol::Rdp).is_err());
+    assert!(parse_quick_connect("[::1]other", Protocol::Rdp).is_err());
+    assert!(parse_quick_connect("[::1", Protocol::Rdp).is_err());
 }

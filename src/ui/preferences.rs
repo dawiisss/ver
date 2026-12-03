@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::models::{AppConfig, Protocol, VncColorLevel};
-use crate::storage::save_config;
+use crate::storage::update_config;
 
 pub fn apply_theme(theme_str: &str) {
     if !gtk::is_initialized() || !glib::MainContext::default().is_owner() {
@@ -27,13 +27,9 @@ fn persist_preferences(
     window: &adw::PreferencesWindow,
     update: impl FnOnce(&mut AppConfig),
 ) -> bool {
-    let mut proposed = config.borrow().clone();
-    update(&mut proposed);
-    match save_config(&proposed) {
-        Ok(()) => {
-            *config.borrow_mut() = proposed;
-            true
-        }
+    let result = update_config(&mut config.borrow_mut(), update);
+    match result {
+        Ok(()) => true,
         Err(error) => {
             window.add_toast(adw::Toast::new(&format!(
                 "Preferences were not saved: {:#}",

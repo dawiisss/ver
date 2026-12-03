@@ -99,13 +99,13 @@ wget -qO- https://raw.githubusercontent.com/dawiisss/ver/main/install.sh | bash
 ### SSH Jump Hosts, Port Forwards & Tunnels
 * **Jump Hosts**: Reach SSH hosts through one or more bastions (`user@bastion:22`, comma separated), passed to `ssh -J`. Jump hosts authenticate with your `~/.ssh/config` and ssh-agent.
 * **Port Forwards**: Attach local (`L 8080:localhost:80`), remote (`R 9000:localhost:3000`) and SOCKS (`D 1080`) forwards to an SSH connection. They stay open while the session runs.
-* **SSH Tunnels for RDP, VNC & SPICE**: Set an SSH server on a graphical connection and VER opens `ssh -L` to it in the background, waits until it is ready, points the viewer at the local end, and closes the tunnel when the session ends. The connection's host is resolved from the SSH server, so internal names work. The tunnel cannot prompt, so it needs a key or ssh-agent, and new host keys are trusted on first use while changed keys are refused.
+* **SSH Tunnels for RDP, VNC & SPICE**: Set an SSH server on a graphical connection. VER waits for SSH to open a private forward and closes it when the session ends or VER quits. The SSH server resolves the destination, so internal names work. RDP keeps the original hostname and port for certificate verification. Choose either SSH tunneling or an RD Gateway for an RDP profile. Tunnels authenticate with a key or ssh-agent and use SSH host-key trust on first use.
 * **Reachability**: Tunnelled and jump-host connections show the status of their first SSH hop.
 * **Imports**: `ProxyJump`, `LocalForward`, `RemoteForward` and `DynamicForward` are read from `~/.ssh/config`, and Remmina SSH tunnel settings are imported.
 
 ### Enterprise-Grade Security
 * **RDP Stdin Credential Hardening**: Passwords are piped over standard input via `xfreerdp3 /from-stdin:force`, eliminating credential exposure in `/proc/<pid>/cmdline` and process monitoring utilities (`ps`, `top`).
-* **Secret Service Keyring Integration**: Store connection passwords in your native system keyring (`gnome-keyring`, `kwallet`, `keepassxc`) via the Freedesktop Secret Service API (`oo7`). Requests run asynchronously with a 30-second timeout. Failed password writes and deletions are reported, and failed initialization can be retried.
+* **Secret Service Keyring Integration**: Store connection passwords in your native system keyring (`gnome-keyring`, `kwallet`, `keepassxc`) via the Freedesktop Secret Service API (`oo7`). Requests run asynchronously with a 30-second timeout. Failed password writes and deletions are reported, and failed initialization can be retried. TigerVNC receives the obfuscated password through an anonymous Linux file descriptor that stays available for reconnects.
 * **Configuration Hardening**: Strict `0700` Unix directory permissions on all user configuration paths (`~/.config/ver`).
 * **Safe Process Group Signaling**: Process group signal termination (`-(pid as i32)`) with PID validity and liveness guards ensures child shells, SSH sessions, and terminal wrappers exit cleanly without orphan processes or accidental self-termination.
 * **Corrupt File Auto-Recovery & User Alerting**: Automatic timestamped backup creation for non-UTF8 or malformed configuration files with proactive GUI warning notifications preventing accidental data loss.
@@ -155,7 +155,7 @@ curl -fsSL https://raw.githubusercontent.com/dawiisss/ver/main/install.sh | bash
 # Or using wget
 wget -qO- https://raw.githubusercontent.com/dawiisss/ver/main/install.sh | bash
 ```
-Installs the binary to `~/.local/bin/ver` and desktop launchers to `~/.local/share/applications/`.
+Installs the binary to `~/.local/bin/ver`. The desktop launcher and icons go under `$XDG_DATA_HOME`, which defaults to `~/.local/share`.
 
 #### System-wide Installation:
 ```bash
@@ -166,7 +166,7 @@ Installs the binary to `/usr/local/bin/ver` and desktop launchers to `/usr/local
 #### Install Options & Version Pinning:
 ```bash
 # Install a specific release version
-curl -fsSL https://raw.githubusercontent.com/dawiisss/ver/main/install.sh | bash -s -- --version v1.6.0
+curl -fsSL https://raw.githubusercontent.com/dawiisss/ver/main/install.sh | bash -s -- --version v1.6.1
 
 # Install to a custom prefix directory
 ./install.sh --prefix /opt/ver
@@ -267,9 +267,15 @@ cargo test --all-targets
 
 Tests that need a live, unlocked Secret Service keyring are opt-in. They use test-specific IDs; run them separately with:
 ```bash
-cargo test --all-targets -- --ignored
+cargo test --all-targets keyring -- --ignored
 ```
 The default suite tests unavailable-keyring errors in a separate process with an isolated D-Bus address. Network tests need permission to bind loopback sockets.
+
+Run the GTK integration tests with a virtual display.
+
+```bash
+xvfb-run -a cargo test --all-targets gtk_ -- --ignored
+```
 
 Verify linter compliance:
 ```bash

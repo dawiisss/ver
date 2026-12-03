@@ -95,10 +95,13 @@ Host web-prod web-backup
 Host db-master
   HostName db.internal.net
   Port 22
+
+Host alpha beta
+  User ops
 "#;
 
     let conns = import_ssh_config_content(ssh_config).unwrap();
-    assert_eq!(conns.len(), 3);
+    assert_eq!(conns.len(), 5);
 
     let web1 = conns.iter().find(|c| c.name == "web-prod").unwrap();
     assert_eq!(web1.host, "192.168.50.10");
@@ -116,6 +119,10 @@ Host db-master
     let db = conns.iter().find(|c| c.name == "db-master").unwrap();
     assert_eq!(db.host, "db.internal.net");
     assert_eq!(db.username, "defaultuser");
+    for alias in ["alpha", "beta"] {
+        let conn = conns.iter().find(|c| c.name == alias).unwrap();
+        assert_eq!(conn.host, alias);
+    }
 }
 
 #[test]
@@ -178,6 +185,33 @@ fn test_rdp_file_import_and_export_roundtrip() {
     assert!(exported.contains("use multimon:i:1"));
     assert!(exported.contains("desktopwidth:i:2560"));
     assert!(exported.contains("desktopheight:i:1440"));
+}
+
+#[test]
+fn rdp_import_decodes_utf16_before_utf8_and_requires_a_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("office.rdp");
+    for name in ["alice", "Zoë 東京"] {
+        let text = format!("full address:s:office.example:3390\r\nusername:s:{name}\r\n");
+        for (bom, encode) in [
+            ([0xFF, 0xFE], u16::to_le_bytes as fn(u16) -> [u8; 2]),
+            ([0xFE, 0xFF], u16::to_be_bytes),
+        ] {
+            let encoded: Vec<u8> = text.encode_utf16().flat_map(encode).collect();
+            for prefix in [&[][..], bom.as_slice()] {
+                std::fs::write(&path, [prefix, &encoded].concat()).unwrap();
+                let conn = ver::import_rdp_file(&path).unwrap();
+                assert_eq!((conn.host.as_str(), conn.port), ("office.example", 3390));
+                assert_eq!(conn.username, name);
+            }
+        }
+    }
+    assert!(import_rdp_content("username:s:alice", None).is_err());
+    assert!(import_rdp_content("full address:s::3389", None).is_err());
+    std::fs::write(&path, b"full address:s:host.test\r\nusername:s:\0").unwrap();
+    assert_eq!(ver::import_rdp_file(&path).unwrap().host, "host.test");
+    std::fs::write(&path, [0xFF, 0xFE, b'a']).unwrap();
+    assert!(ver::import_rdp_file(&path).is_err());
 }
 
 #[test]

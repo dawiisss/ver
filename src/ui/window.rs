@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use crate::importers::{merge_imported_connections, ImportConflictStrategy};
+use crate::importers::{merge_imported_connections_with_conflicts, ImportConflictStrategy};
 use crate::models::{recent_connections, AppConfig, Connection, Protocol};
 use crate::network;
 use crate::prober::{self, HostStatus};
@@ -34,11 +34,11 @@ pub struct AppWindowState {
     pub connections: Vec<Connection>,
     pub selected_id: Option<String>,
     pub search_query: String,
-    pub config: AppConfig,
+    pub config: Rc<RefCell<AppConfig>>,
     pub active_sessions: HashMap<String, ActiveSession>,
     pub host_statuses: HashMap<String, HostStatus>,
     /// Connections whose SSH tunnel is still opening.
-    pub pending_tunnels: HashSet<String>,
+    pub(crate) pending_tunnels: HashMap<String, session::PendingTunnel>,
 }
 
 pub struct MainWindow {
@@ -58,7 +58,7 @@ fn commit_connections<T>(
     match result {
         Ok(value) => {
             let st = state.borrow();
-            tray::update_launch_menu(&st.config, &st.connections);
+            tray::update_launch_menu(&st.config.borrow(), &st.connections);
             Some(value)
         }
         Err(error) => {
@@ -179,10 +179,10 @@ impl MainWindow {
             connections,
             selected_id: None,
             search_query: String::new(),
-            config,
+            config: Rc::new(RefCell::new(config)),
             active_sessions: HashMap::new(),
             host_statuses: HashMap::new(),
-            pending_tunnels: HashSet::new(),
+            pending_tunnels: HashMap::new(),
         }));
 
         let window_title = adw::WindowTitle::builder()
@@ -354,13 +354,13 @@ impl MainWindow {
 
         if storage::was_corrupt_backup_failed() {
             let toast = adw::Toast::new(
-                "A corrupt configuration file could not be backed up; VER will not save over it",
+                "A configuration file could not be read or backed up; VER will not save over it",
             );
             toast.set_timeout(10);
             toast_overlay.add_toast(toast);
         } else if storage::was_corrupt_backup_created() {
             let toast = adw::Toast::new(
-                "Warning: Corrupt configuration file detected; backup created (.corrupt)",
+                "Warning: Unreadable configuration data was skipped; backup created (.corrupt)",
             );
             toast.set_timeout(10);
             toast_overlay.add_toast(toast);
@@ -375,9 +375,20 @@ impl MainWindow {
             .content(&toast_overlay)
             .build();
 
+        // Keep running in the tray when there is one; otherwise closing the window quits.
         window.connect_close_request(move |win| {
-            win.set_visible(false);
-            glib::Propagation::Stop
+            if tray::is_available() {
+                win.set_visible(false);
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+
+        // Shut down both tunnel launches and forwards already handed to a viewer.
+        let state_for_shutdown = state.clone();
+        app.connect_shutdown(move |_| {
+            session::shutdown_tunnels(&mut state_for_shutdown.borrow_mut());
         });
 
         // Helper to create a ListBoxRow for a connection with status dot and protocol icon
@@ -510,10 +521,10 @@ impl MainWindow {
             let create_row_inner = create_row_for_add.clone();
             let toast = toast_overlay.clone();
             Rc::new(move || {
-                let default_protocol = state.borrow().config.default_protocol;
+                let default_protocol = state.borrow().config.borrow().default_protocol;
                 let mut new_conn = Connection::new_with_protocol(default_protocol);
                 new_conn.advanced_settings.vnc_color_level =
-                    state.borrow().config.default_vnc_color_level;
+                    state.borrow().config.borrow().default_vnc_color_level;
                 if commit_connections(&state, &toast, |connections| {
                     connections.push(new_conn.clone())
                 })
@@ -550,7 +561,7 @@ impl MainWindow {
         let toast_for_qc = toast_overlay.clone();
 
         let open_quick_connect = Rc::new(move || {
-            let default_proto = state_for_qc.borrow().config.default_protocol;
+            let default_proto = state_for_qc.borrow().config.borrow().default_protocol;
             let launch_connect = launch_session_for_qc.clone();
             let state_save = state_for_qc.clone();
             let list_box_save = list_box_for_qc.clone();
@@ -638,24 +649,40 @@ impl MainWindow {
                 &window_for_import,
                 move |imported_conns: Vec<Connection>, strategy: ImportConflictStrategy| {
                     if imported_conns.is_empty() {
-                        return false;
+                        return Err("Select at least one connection to import.".into());
                     }
 
-                    let Some(((added, updated, skipped), orphaned_ids)) =
-                        commit_connections(&state_inner, &toast_inner, |connections| {
-                            let before: Vec<String> =
-                                connections.iter().map(|c| c.id.clone()).collect();
-                            let counts =
-                                merge_imported_connections(connections, imported_conns, strategy);
-                            let orphaned: Vec<String> = before
-                                .into_iter()
-                                .filter(|id| !connections.iter().any(|c| &c.id == id))
-                                .collect();
-                            (counts, orphaned)
-                        })
-                    else {
-                        return false;
-                    };
+                    let mut proposed = state_inner.borrow().connections.clone();
+                    let ((added, updated, skipped), ambiguous) =
+                        merge_imported_connections_with_conflicts(
+                            &mut proposed,
+                            imported_conns,
+                            strategy,
+                        );
+                    if let Some(name) = ambiguous.first() {
+                        return Err(format!(
+                            "Several saved profiles match ‘{}’. Deselect that import or choose Skip Duplicates or Keep Both.",
+                            name
+                        ));
+                    }
+                    let remaining_ids: HashSet<&str> =
+                        proposed.iter().map(|c| c.id.as_str()).collect();
+                    let orphaned_ids: Vec<String> = state_inner
+                        .borrow()
+                        .connections
+                        .iter()
+                        .filter(|c| !remaining_ids.contains(c.id.as_str()))
+                        .map(|c| c.id.clone())
+                        .collect();
+                    if commit_connections(&state_inner, &toast_inner, |connections| {
+                        *connections = proposed
+                    })
+                    .is_none()
+                    {
+                        return Err(
+                            "Connections were not saved. Your selection is still available.".into(),
+                        );
+                    }
 
                     // Overwrites that changed endpoint got new IDs; drop the old passwords.
                     for id in orphaned_ids {
@@ -693,7 +720,7 @@ impl MainWindow {
                     )));
 
                     trigger_probe_inner();
-                    true
+                    Ok(())
                 },
             );
         });
@@ -720,21 +747,8 @@ impl MainWindow {
         let window_for_prefs = window.clone();
         let state_for_prefs = state.clone();
         let open_prefs = Rc::new(move || {
-            let config_rc = Rc::new(RefCell::new(state_for_prefs.borrow().config.clone()));
-            let prefs_dialog =
-                PreferencesWindow::build_window(Some(&window_for_prefs), config_rc.clone());
-
-            let state_for_close = state_for_prefs.clone();
-            prefs_dialog.connect_close_request(move |_| {
-                let mut config = config_rc.borrow().clone();
-                let mut st = state_for_close.borrow_mut();
-                // Connections launched from the tray while Preferences was open stay recent.
-                config.last_connected_id = st.config.last_connected_id.clone();
-                config.recent_connection_ids = st.config.recent_connection_ids.clone();
-                st.config = config;
-                gtk::glib::Propagation::Proceed
-            });
-
+            let config = state_for_prefs.borrow().config.clone();
+            let prefs_dialog = PreferencesWindow::build_window(Some(&window_for_prefs), config);
             prefs_dialog.present();
         });
 
@@ -1418,7 +1432,7 @@ impl MainWindow {
         recent_btn.set_create_popup_func(move |_| {
             recent_menu.remove_all();
             let st = state_for_recent.borrow();
-            let recent = recent_connections(&st.config, &st.connections);
+            let recent = recent_connections(&st.config.borrow(), &st.connections);
             if recent.is_empty() {
                 recent_menu.append(Some("No Recent Connections"), Some("win.no-recent"));
             }
@@ -1434,20 +1448,14 @@ impl MainWindow {
 
         {
             let st = state.borrow();
-            tray::update_launch_menu(&st.config, &st.connections);
+            tray::update_launch_menu(&st.config.borrow(), &st.connections);
         }
 
         // Auto-connect Last Session on startup
         let auto_connect_target = {
             let st = state.borrow();
-            if st.config.auto_connect_last {
-                st.config
-                    .last_connected_id
-                    .as_ref()
-                    .and_then(|last_id| st.connections.iter().find(|c| &c.id == last_id).cloned())
-            } else {
-                None
-            }
+            let config = st.config.borrow();
+            config.auto_connect_target(&st.connections).cloned()
         };
 
         if let Some(conn) = auto_connect_target {

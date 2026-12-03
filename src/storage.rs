@@ -45,7 +45,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 static CORRUPT_BACKUP_CREATED: AtomicBool = AtomicBool::new(false);
-/// Corrupt files that could not be backed up. Saving over them would destroy the only copy.
+/// Files that could not be read, or were corrupt and could not be backed up. Saving over them
+/// would destroy the only copy.
 static UNBACKED_CORRUPT_FILES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// Returns true if a corrupt configuration file was detected and backed up during this session.
@@ -53,9 +54,18 @@ pub fn was_corrupt_backup_created() -> bool {
     CORRUPT_BACKUP_CREATED.load(Ordering::SeqCst)
 }
 
-/// Returns true if a corrupt configuration file could not be backed up, so saves to it are refused.
+/// Returns true if a configuration file could not be read, or was corrupt and could not be
+/// backed up, so saves to it are refused.
 pub fn was_corrupt_backup_failed() -> bool {
     !UNBACKED_CORRUPT_FILES.lock().unwrap().is_empty()
+}
+
+/// Refuse later saves to a file whose current contents were never loaded.
+fn protect_unread_file(path: &Path) {
+    let mut protected = UNBACKED_CORRUPT_FILES.lock().unwrap();
+    if !protected.iter().any(|p| p == path) {
+        protected.push(path.to_path_buf());
+    }
 }
 
 fn backup_corrupt_file(path: &Path) {
@@ -66,10 +76,7 @@ fn backup_corrupt_file(path: &Path) {
     let backup_path = PathBuf::from(format!("{}.corrupt.{}", path.display(), timestamp));
     if let Err(e) = fs::copy(path, &backup_path) {
         eprintln!("Failed to backup corrupt file {:?}: {}", path, e);
-        UNBACKED_CORRUPT_FILES
-            .lock()
-            .unwrap()
-            .push(path.to_path_buf());
+        protect_unread_file(path);
     } else {
         eprintln!("Corrupt file backed up to {:?}", backup_path);
         CORRUPT_BACKUP_CREATED.store(true, Ordering::SeqCst);
@@ -79,16 +86,15 @@ fn backup_corrupt_file(path: &Path) {
 /// Loads connections from a specific file path.
 /// Returns an empty vector if the file does not exist.
 /// Automatically backs up corrupt JSON or non-UTF8 files and returns an empty vector.
+/// A file with some unreadable entries is backed up too, and its valid entries are kept.
 pub fn load_connections_from_path(path: &Path) -> Result<Vec<Connection>> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(e) => {
             if e.kind() == std::io::ErrorKind::NotFound {
                 return Ok(Vec::new());
             }
+            protect_unread_file(path);
             return Err(e)
                 .with_context(|| format!("Failed to read connections file at {:?}", path));
         }
@@ -104,17 +110,29 @@ pub fn load_connections_from_path(path: &Path) -> Result<Vec<Connection>> {
     if content.trim().is_empty() {
         return Ok(Vec::new());
     }
-    match serde_json::from_str::<Vec<Connection>>(&content) {
-        Ok(mut connections) => {
-            sanitize_connections(&mut connections);
-            Ok(connections)
-        }
+    let entries = match serde_json::from_str::<Vec<serde_json::Value>>(&content) {
+        Ok(entries) => entries,
         Err(e) => {
             eprintln!("Corrupt connections JSON at {:?}: {}", path, e);
             backup_corrupt_file(path);
-            Ok(Vec::new())
+            return Ok(Vec::new());
+        }
+    };
+    // One entry this version cannot read must not discard the others.
+    let total = entries.len();
+    let mut connections: Vec<Connection> = Vec::with_capacity(total);
+    for (index, entry) in entries.into_iter().enumerate() {
+        match serde_json::from_value(entry) {
+            Ok(connection) => connections.push(connection),
+            Err(e) => eprintln!("Skipping connection {} in {:?}: {}", index + 1, path, e),
         }
     }
+    if connections.len() < total {
+        // The next save drops the skipped entries, so keep a copy of the original.
+        backup_corrupt_file(path);
+    }
+    sanitize_connections(&mut connections);
+    Ok(connections)
 }
 
 /// Saves connections to a specific file path atomically using 4-space indentation.
@@ -135,7 +153,7 @@ fn write_json_atomically<T: Serialize + ?Sized>(path: &Path, data: &T) -> Result
             .unwrap()
             .iter()
             .any(|p| p == path),
-        "{:?} is corrupt and could not be backed up, so it will not be overwritten. Move it aside and restart VER.",
+        "{:?} is unreadable, or is corrupt and could not be backed up, so it will not be overwritten. Move it aside and restart VER.",
         path
     );
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -200,15 +218,13 @@ pub fn update_connections<T>(
 /// Returns default AppConfig if the file does not exist.
 /// Automatically backs up corrupt JSON or non-UTF8 files and returns default AppConfig.
 pub fn load_config_from_path(path: &Path) -> Result<AppConfig> {
-    if !path.exists() {
-        return Ok(AppConfig::default());
-    }
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(e) => {
             if e.kind() == std::io::ErrorKind::NotFound {
                 return Ok(AppConfig::default());
             }
+            protect_unread_file(path);
             return Err(e).with_context(|| format!("Failed to read config file at {:?}", path));
         }
     };
@@ -249,6 +265,14 @@ pub fn load_config() -> Result<AppConfig> {
 pub fn save_config(config: &AppConfig) -> Result<()> {
     let path = get_config_file_path()?;
     save_config_to_path(&path, config)
+}
+
+pub fn update_config(config: &mut AppConfig, update: impl FnOnce(&mut AppConfig)) -> Result<()> {
+    let mut proposed = config.clone();
+    update(&mut proposed);
+    save_config(&proposed)?;
+    *config = proposed;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -405,6 +429,74 @@ mod tests {
             backup_exists,
             "Corrupt backup file should have been created for non-UTF8 binary"
         );
+    }
+
+    #[test]
+    fn unreadable_entries_are_skipped_and_the_original_is_backed_up() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("connections.json");
+        let original = r#"[
+            {"id": "a", "name": "Kept", "protocol": "ssh", "host": "one"},
+            {"id": "b", "name": "From a newer version", "protocol": "telnet"},
+            42,
+            {"id": "c", "name": "Also kept", "protocol": "vnc", "host": "two"}
+        ]"#;
+        fs::write(&path, original).unwrap();
+
+        let loaded = load_connections_from_path(&path).unwrap();
+        let names: Vec<&str> = loaded.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Kept", "Also kept"]);
+
+        let backup = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .expect("the original file should be backed up");
+        assert_eq!(fs::read_to_string(backup.path()).unwrap(), original);
+    }
+
+    #[test]
+    fn file_that_could_not_be_read_is_never_overwritten() {
+        let dir = tempdir().unwrap();
+        // Reading a directory fails with an error other than NotFound, even as root.
+        let path = dir.path().join("connections.json");
+        fs::create_dir(&path).unwrap();
+        assert!(load_connections_from_path(&path).is_err());
+        assert!(was_corrupt_backup_failed());
+
+        let err = save_connections_to_path(&path, &[Connection::default()]).unwrap_err();
+        assert!(err.to_string().contains("unreadable"), "{:#}", err);
+        assert!(path.is_dir());
+
+        let config_path = dir.path().join("config.json");
+        fs::create_dir(&config_path).unwrap();
+        assert!(load_config_from_path(&config_path).is_err());
+        assert!(save_config_to_path(&config_path, &AppConfig::default()).is_err());
+    }
+
+    #[test]
+    fn failed_directory_lookup_protects_both_files_on_a_later_save() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let connections = dir.path().join("connections.json");
+        let config = dir.path().join("config.json");
+        fs::write(&connections, br#"[{"name":"existing"}]"#).unwrap();
+        fs::write(&config, br#"{"theme":"dark"}"#).unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o600)).unwrap();
+        // A privileged test process can traverse even a non-searchable directory.
+        if fs::metadata(&config).is_ok() {
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let read_connections = load_connections_from_path(&connections);
+        let read_config = load_config_from_path(&config);
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(read_connections.is_err());
+        assert!(read_config.is_err());
+        assert!(save_connections_to_path(&connections, &[]).is_err());
+        assert!(save_config_to_path(&config, &AppConfig::default()).is_err());
+        assert_eq!(fs::read(&connections).unwrap(), br#"[{"name":"existing"}]"#);
+        assert_eq!(fs::read(&config).unwrap(), br#"{"theme":"dark"}"#);
     }
 
     #[test]
