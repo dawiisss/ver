@@ -73,14 +73,14 @@ ${COLOR_BOLD}OPTIONS:${COLOR_RESET}
     ${COLOR_CYAN}-u, --user${COLOR_RESET}             Install to user space (~/.local) [Default for non-root users]
     ${COLOR_CYAN}-s, --system${COLOR_RESET}           Install system-wide (/usr/local) [Default when run with sudo/root]
     ${COLOR_CYAN}-p, --prefix <DIR>${COLOR_RESET}     Specify custom installation prefix directory
-    ${COLOR_CYAN}-v, --version <TAG>${COLOR_RESET}    Install a specific release version (e.g. 'v1.6.0' or '1.6.0')
+    ${COLOR_CYAN}-v, --version <TAG>${COLOR_RESET}    Install a specific release version (e.g. 'v1.6.1' or '1.6.1')
     ${COLOR_CYAN}-l, --local${COLOR_RESET}            Install locally built binary from target/release/ver
     ${COLOR_CYAN}-n, --dry-run${COLOR_RESET}          Simulate installation actions without making changes
     ${COLOR_CYAN}--no-deps-check${COLOR_RESET}        Skip checking for optional runtime dependencies
     ${COLOR_CYAN}-h, --help${COLOR_RESET}             Show this help message
 
 ${COLOR_BOLD}ENVIRONMENT VARIABLES:${COLOR_RESET}
-    ${COLOR_CYAN}VERSION${COLOR_RESET}                Target release version to download (e.g. VERSION=v1.6.0)
+    ${COLOR_CYAN}VERSION${COLOR_RESET}                Target release version to download (e.g. VERSION=v1.6.1)
     ${COLOR_CYAN}PREFIX${COLOR_RESET}                 Target installation prefix (e.g. PREFIX=/opt/ver)
     ${COLOR_CYAN}INSTALL_MODE${COLOR_RESET}           'user' or 'system'
 
@@ -88,7 +88,7 @@ ${COLOR_BOLD}EXAMPLES:${COLOR_RESET}
     curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | bash
     ./install.sh --user
     sudo ./install.sh --system
-    ./install.sh --version v1.6.0
+    ./install.sh --version v1.6.1
     ./install.sh --local
 
 EOF
@@ -248,18 +248,9 @@ resolve_version() {
 
 # --- Determine Installation Paths ---
 resolve_paths() {
-    local is_root=false
-    if [ "$(id -u)" -eq 0 ]; then
-        is_root=true
-    fi
-
     if [ -n "$CUSTOM_PREFIX" ]; then
         INSTALL_PREFIX="$CUSTOM_PREFIX"
-    elif [ "$INSTALL_MODE" = "system" ]; then
-        INSTALL_PREFIX="/usr/local"
-    elif [ "$INSTALL_MODE" = "user" ]; then
-        INSTALL_PREFIX="${XDG_DATA_HOME:-$HOME/.local}"
-    elif [ "$is_root" = true ]; then
+    elif [[ "$INSTALL_MODE" == system || ( "$INSTALL_MODE" != user && "$EUID" -eq 0 ) ]]; then
         INSTALL_PREFIX="/usr/local"
         INSTALL_MODE="system"
     else
@@ -267,12 +258,16 @@ resolve_paths() {
         INSTALL_MODE="user"
     fi
 
-    # Ensure clean path resolution
     BIN_DIR="${INSTALL_PREFIX}/bin"
-    APPS_DIR="${INSTALL_PREFIX}/share/applications"
-    PIXMAPS_DIR="${INSTALL_PREFIX}/share/pixmaps"
-    ICONS_SCALABLE_DIR="${INSTALL_PREFIX}/share/icons/hicolor/scalable/apps"
-    ICONS_256_DIR="${INSTALL_PREFIX}/share/icons/hicolor/256x256/apps"
+    local share_dir="${INSTALL_PREFIX}/share"
+    if [[ -z "$CUSTOM_PREFIX" && "$INSTALL_MODE" == "user" && "${XDG_DATA_HOME:-}" == /* ]]; then
+        share_dir="$XDG_DATA_HOME"
+    fi
+    APPS_DIR="${share_dir}/applications"
+    PIXMAPS_DIR="${share_dir}/pixmaps"
+    ICON_THEME_DIR="${share_dir}/icons/hicolor"
+    ICONS_SCALABLE_DIR="${ICON_THEME_DIR}/scalable/apps"
+    ICONS_256_DIR="${ICON_THEME_DIR}/256x256/apps"
 
     info "Installation scope: ${COLOR_CYAN}${INSTALL_MODE:-custom}${COLOR_RESET}"
     info "Installation prefix: ${COLOR_CYAN}${INSTALL_PREFIX}${COLOR_RESET}"
@@ -460,7 +455,7 @@ do_install() {
     fi
 
     if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-        gtk-update-icon-cache -f -q -t "${INSTALL_PREFIX}/share/icons/hicolor" 2>/dev/null || true
+        gtk-update-icon-cache -f -q -t "$ICON_THEME_DIR" 2>/dev/null || true
     fi
 
     # PATH Check

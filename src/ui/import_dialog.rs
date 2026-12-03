@@ -23,7 +23,7 @@ pub struct ImportDialog;
 impl ImportDialog {
     pub fn show<FImport>(parent: &impl IsA<gtk::Window>, on_import: FImport)
     where
-        FImport: Fn(Vec<Connection>, ImportConflictStrategy) -> bool + 'static,
+        FImport: Fn(Vec<Connection>, ImportConflictStrategy) -> Result<(), String> + 'static,
     {
         let window = adw::Window::builder()
             .transient_for(parent)
@@ -401,15 +401,16 @@ impl ImportDialog {
                 .map(|c| c.connection.clone())
                 .collect();
 
-            if on_import(to_import, strategy) {
-                if let Some(win) = win_import.upgrade() {
-                    win.close();
+            match on_import(to_import, strategy) {
+                Ok(()) => {
+                    if let Some(win) = win_import.upgrade() {
+                        win.close();
+                    }
                 }
-            } else {
-                banner.set_title(
-                    "Connections were not saved. Your selection is still available; please retry.",
-                );
-                banner.set_revealed(true);
+                Err(message) => {
+                    banner.set_title(&message);
+                    banner.set_revealed(true);
+                }
             }
         });
 

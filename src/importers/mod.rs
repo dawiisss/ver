@@ -4,6 +4,7 @@ pub mod remmina;
 pub mod ssh_config;
 
 use crate::models::{sanitize_connections, Connection};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,22 +102,64 @@ fn credential_target_changed(previous: &Connection, next: &Connection) -> bool {
 /// Returns (added_count, updated_count, skipped_count).
 pub fn merge_imported_connections(
     existing: &mut Vec<Connection>,
-    mut imported: Vec<Connection>,
+    imported: Vec<Connection>,
     strategy: ImportConflictStrategy,
 ) -> (usize, usize, usize) {
+    merge_imported_connections_with_conflicts(existing, imported, strategy).0
+}
+
+pub(crate) fn merge_imported_connections_with_conflicts(
+    existing: &mut Vec<Connection>,
+    mut imported: Vec<Connection>,
+    strategy: ImportConflictStrategy,
+) -> ((usize, usize, usize), Vec<String>) {
     let mut added = 0;
     let mut updated = 0;
     let mut skipped = 0;
+    let mut ambiguous = Vec::new();
     sanitize_connections(&mut imported);
 
-    for mut new_conn in imported {
-        let existing_idx = existing.iter().position(|c| {
-            c.id == new_conn.id
-                || (c.name.eq_ignore_ascii_case(&new_conn.name)
-                    && c.host.eq_ignore_ascii_case(&new_conn.host)
-                    && c.protocol == new_conn.protocol
-                    && c.resolve_port() == new_conn.resolve_port())
-        });
+    // Reserve exact backup IDs before matching endpoints, regardless of import order.
+    let saved_count = existing.len();
+    let saved_ids: HashMap<_, _> = existing
+        .iter()
+        .enumerate()
+        .map(|(idx, conn)| (conn.id.as_str(), idx))
+        .collect();
+    let id_matches: Vec<_> = imported
+        .iter()
+        .map(|conn| saved_ids.get(conn.id.as_str()).copied())
+        .collect();
+    let mut claimed: HashSet<_> = id_matches.iter().flatten().copied().collect();
+
+    for (mut new_conn, mut existing_idx) in imported.into_iter().zip(id_matches) {
+        if existing_idx.is_none() {
+            let mut endpoints = existing[..saved_count]
+                .iter()
+                .enumerate()
+                .filter(|(idx, c)| {
+                    !claimed.contains(idx)
+                        && c.name.eq_ignore_ascii_case(&new_conn.name)
+                        && c.host.eq_ignore_ascii_case(&new_conn.host)
+                        && c.protocol == new_conn.protocol
+                        && c.resolve_port() == new_conn.resolve_port()
+                });
+            let ambiguous_endpoint =
+                strategy == ImportConflictStrategy::Overwrite && endpoints.clone().nth(1).is_some();
+            // The same named host can have separate accounts, even if the user
+            // selected only one of them from the backup.
+            existing_idx = endpoints
+                .find(|(_, saved)| !credential_target_changed(saved, &new_conn))
+                .map(|(idx, _)| idx);
+            if existing_idx.is_some() && ambiguous_endpoint {
+                ambiguous.push(new_conn.name);
+                skipped += 1;
+                continue;
+            }
+            if let Some(idx) = existing_idx {
+                claimed.insert(idx);
+            }
+        }
 
         match existing_idx {
             Some(idx) => match strategy {
@@ -155,5 +198,5 @@ pub fn merge_imported_connections(
         }
     }
 
-    (added, updated, skipped)
+    ((added, updated, skipped), ambiguous)
 }

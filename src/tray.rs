@@ -2,12 +2,18 @@ use gtk::gdk_pixbuf::Pixbuf;
 use ksni::menu::{StandardItem, SubMenu};
 use ksni::{blocking::Handle, Icon, MenuItem, Tray};
 use std::io::Cursor;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{mpsc, OnceLock};
+use std::time::Duration;
 
 use crate::models::{pinned_connections, recent_connections, AppConfig, Connection};
 
 static TRAY_ICON: OnceLock<Option<Icon>> = OnceLock::new();
 static MENU_UPDATES: OnceLock<mpsc::Sender<LaunchEntries>> = OnceLock::new();
+const UNREGISTERED: u8 = 0;
+const AVAILABLE: u8 = 1;
+const OFFLINE: u8 = 2;
+static TRAY_STATUS: AtomicU8 = AtomicU8::new(UNREGISTERED);
 
 #[allow(clippy::chunks_exact_to_as_chunks)]
 fn get_tray_icon() -> Option<Icon> {
@@ -41,6 +47,7 @@ fn get_tray_icon() -> Option<Icon> {
 pub enum TrayMessage {
     Show,
     Connect(String),
+    Unavailable,
     Quit,
 }
 
@@ -87,20 +94,39 @@ pub fn menu_label(name: &str) -> String {
 }
 
 /// Apply menu updates on a worker thread, because `Handle::update` waits for the tray service.
-pub fn attach_handle(handle: Handle<VerTray>) {
+pub fn attach_handle(handle: Handle<VerTray>, messages: async_channel::Sender<TrayMessage>) {
     let (tx, rx) = mpsc::channel::<LaunchEntries>();
+    let _ =
+        TRAY_STATUS.compare_exchange(UNREGISTERED, AVAILABLE, Ordering::AcqRel, Ordering::Acquire);
     std::thread::spawn(move || {
-        while let Ok(mut entries) = rx.recv() {
-            // Only the newest menu matters.
-            while let Ok(newer) = rx.try_recv() {
-                entries = newer;
-            }
-            if handle.update(|tray| tray.entries = entries).is_none() {
-                break;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(mut entries) => {
+                    while let Ok(newer) = rx.try_recv() {
+                        entries = newer;
+                    }
+                    if handle.update(|tray| tray.entries = entries).is_none() {
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if !handle.is_closed() => continue,
+                Err(_) => break,
             }
         }
+        mark_unavailable(&messages);
     });
     let _ = MENU_UPDATES.set(tx);
+}
+
+/// Whether a tray icon was registered, so a hidden window can be reopened from it.
+pub fn is_available() -> bool {
+    TRAY_STATUS.load(Ordering::Acquire) == AVAILABLE
+}
+
+fn mark_unavailable(messages: &async_channel::Sender<TrayMessage>) {
+    if TRAY_STATUS.swap(OFFLINE, Ordering::AcqRel) == AVAILABLE {
+        let _ = messages.try_send(TrayMessage::Unavailable);
+    }
 }
 
 /// Refresh the tray's pinned and recent connections. Does nothing without a tray.
@@ -128,6 +154,15 @@ pub struct VerTray {
 }
 
 impl Tray for VerTray {
+    fn watcher_online(&self) {
+        TRAY_STATUS.store(AVAILABLE, Ordering::Release);
+    }
+
+    fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
+        mark_unavailable(&self.tx);
+        true
+    }
+
     fn id(&self) -> String {
         "io.github.dawiisss.ver".into()
     }
@@ -231,6 +266,22 @@ mod tests {
             entries: LaunchEntries::default(),
         };
         assert_eq!(labels(&tray.menu()), ["Show", "--", "Quit"]);
+    }
+
+    #[test]
+    fn watcher_loss_disables_close_to_tray_and_requests_window_restore() {
+        let (tx, rx) = async_channel::unbounded();
+        let tray = VerTray {
+            tx,
+            entries: LaunchEntries::default(),
+        };
+
+        tray.watcher_online();
+        assert!(is_available());
+        assert!(tray.watcher_offline(ksni::OfflineReason::No));
+        assert!(!is_available());
+        assert_eq!(rx.try_recv().unwrap(), TrayMessage::Unavailable);
+        TRAY_STATUS.store(UNREGISTERED, Ordering::Release);
     }
 
     #[test]

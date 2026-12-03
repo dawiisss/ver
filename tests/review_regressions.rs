@@ -94,6 +94,24 @@ fn imports_preserve_distinct_ports_for_every_conflict_strategy() {
 }
 
 #[test]
+fn rdp_gateway_accepts_a_single_address() {
+    let mut conn = Connection {
+        protocol: Protocol::Rdp,
+        ..endpoint(3389)
+    };
+    for address in [
+        "gw.example.test",
+        "gw.example.test:8443",
+        "[2001:db8::1]:443",
+    ] {
+        conn.advanced_settings.rdp_gateway = address.into();
+        conn.validate().unwrap();
+    }
+    conn.advanced_settings.rdp_gateway = "first.example.test,second.example.test".into();
+    assert!(conn.validate().unwrap_err().contains("RD Gateway"));
+}
+
+#[test]
 fn duplicate_import_ids_and_repeated_renames_remain_distinct() {
     let first = endpoint(22);
     let mut second = first.clone();
@@ -237,4 +255,180 @@ fn overwrite_of_different_endpoint_or_identity_rotates_credential_id() {
     renamed_only.group = "Elsewhere".into();
     renamed_only.host = "EXAMPLE.test".into();
     assert_eq!(overwrite(renamed_only), original_id);
+}
+
+#[test]
+fn import_prefers_exact_id_and_skips_ambiguous_overwrites() {
+    let first = Connection {
+        username: "alice".into(),
+        ..endpoint(3389)
+    };
+    let second = Connection {
+        id: uuid::Uuid::new_v4().to_string(),
+        username: "bob".into(),
+        ..first.clone()
+    };
+    let mut updated = second.clone();
+    updated.group = "Updated".into();
+    let mut existing = vec![first.clone(), second.clone()];
+    assert_eq!(
+        merge_imported_connections(
+            &mut existing,
+            vec![updated.clone()],
+            ImportConflictStrategy::Overwrite
+        ),
+        (0, 1, 0)
+    );
+    assert_eq!(existing[0].id, first.id);
+    assert_eq!(existing[0].username, "alice");
+    assert_eq!(existing[1].id, second.id);
+    assert_eq!(existing[1].group, "Updated");
+
+    updated.id = uuid::Uuid::new_v4().to_string();
+    updated.group = "Ambiguous".into();
+    assert_eq!(
+        merge_imported_connections(
+            &mut existing,
+            vec![updated],
+            ImportConflictStrategy::Overwrite
+        ),
+        (0, 0, 1)
+    );
+    assert_eq!(existing[0].id, first.id);
+    assert_eq!(existing[1].id, second.id);
+    assert_eq!(existing[1].group, "Updated");
+}
+
+#[test]
+fn backup_accounts_survive_full_and_partial_restores_in_either_order() {
+    let alice = Connection {
+        username: "alice".into(),
+        ..endpoint(22)
+    };
+    let bob = Connection {
+        id: Connection::default().id,
+        username: "bob".into(),
+        ..alice.clone()
+    };
+    for order in [[alice.clone(), bob.clone()], [bob.clone(), alice.clone()]] {
+        let backup = export_connections_json(&order).unwrap();
+        for strategy in [
+            ImportConflictStrategy::SkipDuplicates,
+            ImportConflictStrategy::Overwrite,
+        ] {
+            let mut selected = vec![order[0].clone()];
+            assert_eq!(
+                merge_imported_connections(&mut selected, vec![order[1].clone()], strategy),
+                (1, 0, 0)
+            );
+            assert_eq!(selected, order);
+            for mut saved in [vec![], vec![alice.clone()]] {
+                let restored = import_connections_json(&backup).unwrap();
+                let originally_empty = saved.is_empty();
+                let counts = merge_imported_connections(&mut saved, restored, strategy);
+                let expected = match (originally_empty, strategy) {
+                    (true, _) => (2, 0, 0),
+                    (false, ImportConflictStrategy::SkipDuplicates) => (1, 0, 1),
+                    _ => (1, 1, 0),
+                };
+                assert_eq!(counts, expected);
+                assert_eq!(saved.len(), 2);
+                assert!(saved.contains(&alice) && saved.contains(&bob));
+                let again = import_connections_json(&backup).unwrap();
+                let counts = merge_imported_connections(&mut saved, again, strategy);
+                assert_eq!(counts.0, 0);
+                assert!(saved.contains(&alice) && saved.contains(&bob));
+            }
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn install_and_uninstall_respect_user_data_and_explicit_prefixes() {
+    use std::{path::Path, process::Command};
+
+    const DESKTOP: &str = "applications/io.github.dawiisss.ver.desktop";
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = dir.path();
+    let home = fixture.join("test home");
+    let data = fixture.join("desktop data");
+    let prefix = fixture.join("custom prefix");
+    fs::copy(root.join("install.sh"), fixture.join("install.sh")).unwrap();
+    std::os::unix::fs::symlink(root.join("data"), fixture.join("data")).unwrap();
+    fs::write(fixture.join("ver"), b"fixture binary").unwrap();
+    let run = |script: &Path, args: &[&str]| {
+        let output = Command::new("bash")
+            .arg(script)
+            .args(args)
+            .current_dir(fixture)
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", &data)
+            .env("XDG_CONFIG_HOME", fixture.join("config"))
+            .env_remove("PREFIX")
+            .env_remove("INSTALL_MODE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let install = fixture.join("install.sh");
+    let uninstall = root.join("uninstall.sh");
+    run(&install, &["--local", "--no-deps-check", "--user"]);
+    let bin = home.join(".local/bin/ver");
+    let icon = data.join("icons/hicolor/scalable/apps/io.github.dawiisss.ver.svg");
+    assert_eq!(fs::read(&bin).unwrap(), b"fixture binary");
+    assert!(data.join(DESKTOP).is_file() && icon.is_file());
+    assert!(!data.join("bin/ver").exists() && !data.join("share").exists());
+
+    // A custom prefix coexists with the user install and is removed independently.
+    let custom = prefix.to_str().unwrap();
+    run(
+        &install,
+        &["--local", "--no-deps-check", "--prefix", custom],
+    );
+    assert!(prefix.join("bin/ver").is_file() && prefix.join("share").join(DESKTOP).is_file());
+    run(&uninstall, &["--prefix", custom]);
+    assert!(!prefix.join("bin/ver").exists() && !prefix.join("share").join(DESKTOP).exists());
+    assert!(bin.is_file() && data.join(DESKTOP).is_file());
+
+    // Remove the old --user layout and the former automatic-install desktop entry as well.
+    let legacy = [
+        data.join("bin/ver"),
+        data.join("share").join(DESKTOP),
+        home.join(".local/share").join(DESKTOP),
+    ];
+    for file in &legacy {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, b"previous install").unwrap();
+    }
+    let unrelated = data.join("applications/other.desktop");
+    fs::write(&unrelated, b"other app").unwrap();
+    run(&uninstall, &["--user"]);
+    assert!(!bin.exists() && !data.join(DESKTOP).exists() && !icon.exists());
+    assert!(legacy.iter().all(|file| !file.exists()));
+    assert!(unrelated.is_file());
+
+    let user_data = home.join(".local/share/ver");
+    fs::create_dir_all(&user_data).unwrap();
+    fs::create_dir_all(fixture.join("relative/ver")).unwrap();
+    let preview = Command::new("bash")
+        .arg(&uninstall)
+        .args(["--user", "--purge", "--dry-run"])
+        .current_dir(fixture)
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", "relative")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .output()
+        .unwrap();
+    assert!(preview.status.success());
+    let paths = String::from_utf8(preview.stdout).unwrap();
+    assert!(paths.contains(user_data.to_str().unwrap()));
+    assert!(!paths.contains("relative/ver"));
 }

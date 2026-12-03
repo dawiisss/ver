@@ -13,6 +13,12 @@ pub fn import_rdp_content(
     content: &str,
     file_name: Option<&str>,
 ) -> Result<Connection, ImporterError> {
+    let content = content.trim_end_matches('\0');
+    if content.contains('\0') {
+        return Err(ImporterError::InvalidFormat(
+            "Unexpected NUL in RDP properties".into(),
+        ));
+    }
     let mut string_props: HashMap<String, String> = HashMap::new();
     let mut int_props: HashMap<String, i64> = HashMap::new();
 
@@ -53,21 +59,18 @@ pub fn import_rdp_content(
         ));
     }
 
-    let raw_address = string_props
-        .get("full address")
-        .cloned()
-        .unwrap_or_default();
-
-    let (host, port) = parse_host_port(&raw_address, 3389);
+    let raw_address = string_props.get("full address").map_or("", String::as_str);
+    let (host, port) = parse_host_port(raw_address, 3389);
+    if host.trim().is_empty() {
+        return Err(ImporterError::InvalidFormat(
+            "RDP file is missing a destination in 'full address'".into(),
+        ));
+    }
 
     let fallback_name = file_name
         .and_then(|f| Path::new(f).file_stem())
         .and_then(|s| s.to_str())
-        .unwrap_or(if host.is_empty() {
-            "Imported RDP"
-        } else {
-            &host
-        });
+        .unwrap_or(&host);
 
     let username = string_props.get("username").cloned().unwrap_or_default();
     let domain = string_props.get("domain").cloned().unwrap_or_default();
@@ -171,53 +174,46 @@ pub fn import_rdp_file(path: &Path) -> Result<Connection, ImporterError> {
     import_rdp_content(&content, filename)
 }
 
-#[allow(clippy::chunks_exact_to_as_chunks, clippy::manual_is_multiple_of)]
 fn decode_rdp_bytes(bytes: &[u8]) -> Result<String, ImporterError> {
-    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-        // UTF-16LE with BOM
-        let u16_slice: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
-            .collect();
-        return char::decode_utf16(u16_slice)
-            .collect::<Result<String, _>>()
-            .map_err(|e| {
-                ImporterError::InvalidFormat(format!("Invalid UTF-16LE encoding: {}", e))
-            });
-    } else if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
-        // UTF-16BE with BOM
-        let u16_slice: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
-            .collect();
-        return char::decode_utf16(u16_slice)
-            .collect::<Result<String, _>>()
-            .map_err(|e| {
-                ImporterError::InvalidFormat(format!("Invalid UTF-16BE encoding: {}", e))
-            });
-    } else if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
-        // UTF-8 with BOM
-        return String::from_utf8(bytes[3..].to_vec())
+    if let Some(body) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(body, u16::from_le_bytes);
+    }
+    if let Some(body) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(body, u16::from_be_bytes);
+    }
+    if let Some(body) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8(body.to_vec())
             .map_err(|e| ImporterError::InvalidFormat(format!("Invalid UTF-8 encoding: {}", e)));
     }
 
-    // Try standard UTF-8, fall back to lossy conversion if needed
-    match String::from_utf8(bytes.to_vec()) {
-        Ok(s) => Ok(s),
-        Err(_) => {
-            // Check for UTF-16LE without BOM (common when alternating null bytes exist)
-            if bytes.len() >= 4 && bytes.len() % 2 == 0 && (bytes[1] == 0 || bytes[3] == 0) {
-                let u16_slice: Vec<u16> = bytes
-                    .chunks_exact(2)
-                    .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
-                    .collect();
-                if let Ok(s) = char::decode_utf16(u16_slice).collect::<Result<String, _>>() {
-                    return Ok(s);
-                }
+    // Look for an aligned colon and ASCII type tag (or the space before it).
+    // A trailing NUL on an otherwise UTF-8 file can follow a single colon.
+    for marker in bytes.windows(4).step_by(2) {
+        match marker {
+            [b':', 0, tag, 0] if tag.is_ascii_alphabetic() || tag.is_ascii_whitespace() => {
+                return decode_utf16(bytes, u16::from_le_bytes)
             }
-            Ok(String::from_utf8_lossy(bytes).into_owned())
+            [0, b':', 0, tag] if tag.is_ascii_alphabetic() || tag.is_ascii_whitespace() => {
+                return decode_utf16(bytes, u16::from_be_bytes)
+            }
+            _ => {}
         }
     }
+    Ok(String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn decode_utf16(bytes: &[u8], read_unit: fn([u8; 2]) -> u16) -> Result<String, ImporterError> {
+    // Keep the decoder compatible with Rust versions before slice::as_chunks.
+    #[allow(clippy::chunks_exact_to_as_chunks)]
+    let pairs = bytes.chunks_exact(2);
+    if !pairs.remainder().is_empty() {
+        return Err(ImporterError::InvalidFormat(
+            "Incomplete UTF-16 code unit".into(),
+        ));
+    }
+    char::decode_utf16(pairs.map(|pair| read_unit([pair[0], pair[1]])))
+        .collect::<Result<_, _>>()
+        .map_err(|e| ImporterError::InvalidFormat(format!("Invalid UTF-16 encoding: {}", e)))
 }
 
 /// Exports a VER `Connection` as a standard `.rdp` file string.

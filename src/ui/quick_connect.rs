@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -88,18 +88,21 @@ fn parse_host_and_port(input: &str, default_port: u16) -> Result<(String, u16), 
     }
 
     // IPv6 enclosed in brackets: [fe80::1]:22
-    if trimmed.starts_with('[') {
-        if let Some(close_idx) = trimmed.find(']') {
-            let host = trimmed[1..close_idx].to_string();
-            let remainder = &trimmed[close_idx + 1..];
-            if let Some(port_str) = remainder.strip_prefix(':') {
-                let port = port_str
-                    .parse::<u16>()
-                    .map_err(|_| format!("Invalid port number: {}", port_str))?;
-                return Ok((host, port));
-            }
-            return Ok((host, default_port));
-        }
+    if let Some(bracketed) = trimmed.strip_prefix('[') {
+        let (host, suffix) = bracketed
+            .split_once(']')
+            .ok_or("Missing closing ']' in address")?;
+        let port = if suffix.is_empty() {
+            default_port
+        } else {
+            let value = suffix
+                .strip_prefix(':')
+                .ok_or("Expected ':port' after ']'")?;
+            value
+                .parse::<u16>()
+                .map_err(|_| format!("Invalid port number: {}", value))?
+        };
+        return Ok((host.to_string(), port));
     }
 
     // Standard host:port
@@ -243,9 +246,40 @@ impl QuickConnectDialog {
         toolbar_view.set_content(Some(&scrolled));
         window.set_content(Some(&toolbar_view));
 
-        // Connect URI live parsing
-        let updating = Rc::new(RefCell::new(false));
-        let updating_clone = updating.clone();
+        for button in [&connect_btn, &save_connect_btn] {
+            host_row
+                .bind_property("text", button, "sensitive")
+                .transform_to(|_, host: String| Some(!host.trim().is_empty()))
+                .sync_create()
+                .build();
+        }
+
+        // A manual endpoint edit makes the detail fields authoritative.
+        let syncing = Rc::new(Cell::new(false));
+        let use_details = {
+            let syncing = syncing.clone();
+            let target = uri_entry.downgrade();
+            let banner = banner.clone();
+            move || {
+                if syncing.get() {
+                    return;
+                }
+                if let Some(target) = target.upgrade() {
+                    syncing.set(true);
+                    target.set_text("");
+                    syncing.set(false);
+                }
+                banner.set_revealed(false);
+            }
+        };
+        let changed = use_details.clone();
+        host_row.connect_changed(move |_| changed());
+        let changed = use_details.clone();
+        user_row.connect_changed(move |_| changed());
+        let changed = use_details.clone();
+        port_row.connect_value_notify(move |_| changed());
+        proto_row.connect_selected_notify(move |_| use_details());
+
         let host_row_clone = host_row.clone();
         let port_row_clone = port_row.clone();
         let user_row_clone = user_row.clone();
@@ -253,10 +287,10 @@ impl QuickConnectDialog {
         let banner_input = banner.clone();
 
         uri_entry.connect_changed(move |entry| {
-            banner_input.set_revealed(false);
-            if *updating_clone.borrow() {
+            if syncing.get() {
                 return;
             }
+            syncing.set(true);
             let text = entry.text();
             let selected_proto = match proto_row_clone.selected() {
                 0 => Protocol::Rdp,
@@ -266,21 +300,30 @@ impl QuickConnectDialog {
                 _ => Protocol::Xrdp,
             };
 
-            if let Ok(conn) = parse_quick_connect(&text, selected_proto) {
-                *updating_clone.borrow_mut() = true;
-                let proto_idx = match conn.protocol {
-                    Protocol::Rdp => 0,
-                    Protocol::Vnc => 1,
-                    Protocol::Spice => 2,
-                    Protocol::Ssh => 3,
-                    Protocol::Xrdp => 4,
-                };
-                proto_row_clone.set_selected(proto_idx);
-                host_row_clone.set_text(&conn.host);
-                port_row_clone.set_value(conn.port as f64);
-                user_row_clone.set_text(&conn.username);
-                *updating_clone.borrow_mut() = false;
+            match parse_quick_connect(&text, selected_proto) {
+                Ok(conn) => {
+                    let proto_idx = match conn.protocol {
+                        Protocol::Rdp => 0,
+                        Protocol::Vnc => 1,
+                        Protocol::Spice => 2,
+                        Protocol::Ssh => 3,
+                        Protocol::Xrdp => 4,
+                    };
+                    proto_row_clone.set_selected(proto_idx);
+                    host_row_clone.set_text(&conn.host);
+                    port_row_clone.set_value(conn.port as f64);
+                    user_row_clone.set_text(&conn.username);
+                    banner_input.set_revealed(false);
+                }
+                Err(error) => {
+                    host_row_clone.set_text("");
+                    port_row_clone.set_value(selected_proto.default_port() as f64);
+                    user_row_clone.set_text("");
+                    banner_input.set_title(&error);
+                    banner_input.set_revealed(!text.trim().is_empty());
+                }
             }
+            syncing.set(false);
         });
 
         // Cancel

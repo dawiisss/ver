@@ -1,12 +1,14 @@
 use crate::models::{
-    format_host_port, Connection, RdpCertHandling, RdpColorDepth, RdpNetworkProfile,
-    RdpSecurityProtocol, SshDestination,
+    bracket_ipv6, format_host_port, Connection, RdpCertHandling, RdpColorDepth, RdpNetworkProfile,
+    RdpSecurityProtocol,
 };
 use std::env;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+
+mod tunnel;
+pub(crate) use tunnel::open_ssh_tunnel_cancellable;
+pub use tunnel::{build_tunnel_args, open_ssh_tunnel, SshTunnel};
 
 /// Linux terminal emulator search order for interactive SSH sessions.
 pub const TERMINAL_CANDIDATES: &[&str] = &[
@@ -117,6 +119,8 @@ pub fn build_rdp_args(conn: &Connection, _password: Option<&str>) -> Vec<String>
 
     if conn.advanced_settings.clipboard_sharing {
         args.push("+clipboard".to_string());
+    } else {
+        args.push("-clipboard".to_string());
     }
 
     match conn.advanced_settings.rdp_color_depth {
@@ -182,7 +186,10 @@ pub fn build_rdp_args(conn: &Connection, _password: Option<&str>) -> Vec<String>
     }
 
     if !conn.advanced_settings.rdp_gateway.trim().is_empty() {
-        args.push(format!("/g:{}", conn.advanced_settings.rdp_gateway.trim()));
+        args.push(format!(
+            "/gateway:g:{}",
+            conn.advanced_settings.rdp_gateway.trim()
+        ));
     }
 
     if !conn.advanced_settings.rdp_shared_folder.trim().is_empty() {
@@ -305,147 +312,6 @@ fn push_identity(args: &mut Vec<String>, key_path: &str) {
     args.push(expanded);
 }
 
-/// How long to wait for an SSH tunnel to authenticate and start listening.
-pub const SSH_TUNNEL_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// A background `ssh -N -L` process forwarding a local port to the connection's host.
-pub struct SshTunnel {
-    pub child: Child,
-    pub local_port: u16,
-}
-
-/// Arguments for `ssh` forwarding `127.0.0.1:local_port` to the connection's host and port
-/// through its tunnel host. Without a terminal ssh cannot prompt, so authentication must use
-/// a key or agent, and unknown host keys are accepted on first use (changed keys still fail).
-pub fn build_tunnel_args(conn: &Connection, local_port: u16) -> Result<Vec<String>, String> {
-    let gateway = SshDestination::parse(&conn.advanced_settings.ssh_tunnel_host)
-        .map_err(|e| format!("SSH tunnel: {}", e))?;
-    let dest_host = conn.host.trim().trim_matches(['[', ']']);
-    let dest_host = if dest_host.contains(':') {
-        format!("[{}]", dest_host)
-    } else {
-        dest_host.to_string()
-    };
-    let mut args: Vec<String> = [
-        "-N",
-        "-o",
-        "ExitOnForwardFailure=yes",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-        "-o",
-        "ServerAliveInterval=30",
-        "-L",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
-    args.push(format!(
-        "127.0.0.1:{}:{}:{}",
-        local_port,
-        dest_host,
-        conn.resolve_port()
-    ));
-    if let Some(port) = gateway.port {
-        args.push("-p".to_string());
-        args.push(port.to_string());
-    }
-    push_identity(&mut args, &conn.advanced_settings.ssh_tunnel_identity_file);
-    args.push("--".to_string());
-    args.push(gateway.target());
-    Ok(args)
-}
-
-/// A copy of `conn` that a viewer can use to connect through a tunnel's local port.
-pub fn through_tunnel(conn: &Connection, local_port: u16) -> Connection {
-    let mut tunneled = conn.clone();
-    tunneled.host = Ipv4Addr::LOCALHOST.to_string();
-    tunneled.port = local_port;
-    tunneled.advanced_settings.ssh_tunnel_host.clear();
-    tunneled
-}
-
-fn free_local_port() -> Result<u16, String> {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .and_then(|listener| listener.local_addr())
-        .map(|addr| addr.port())
-        .map_err(|e| format!("Could not find a free local port for the SSH tunnel: {}", e))
-}
-
-/// Start an SSH tunnel and block until its local port accepts connections.
-pub fn open_ssh_tunnel(conn: &Connection) -> Result<SshTunnel, String> {
-    open_ssh_tunnel_with(conn, "ssh", free_local_port()?, SSH_TUNNEL_TIMEOUT)
-}
-
-fn open_ssh_tunnel_with(
-    conn: &Connection,
-    binary: &str,
-    local_port: u16,
-    timeout: Duration,
-) -> Result<SshTunnel, String> {
-    check_launch_host(conn)?;
-    let args = build_tunnel_args(conn, local_port)?;
-    let gateway = conn.advanced_settings.ssh_tunnel_host.trim();
-
-    let mut cmd = Command::new(binary);
-    cmd.args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to start ssh for the tunnel: {}", e))?;
-
-    let local = SocketAddr::from((Ipv4Addr::LOCALHOST, local_port));
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            use std::io::Read;
-            let mut message = String::new();
-            if let Some(stderr) = child.stderr.take() {
-                let _ = stderr.take(4096).read_to_string(&mut message);
-            }
-            // Drop ssh's notice about trusting a new host key; the failure follows it.
-            let message = message
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty() && !line.starts_with("Warning: Permanently added"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(if message.is_empty() {
-                format!("SSH tunnel through {} exited ({})", gateway, status)
-            } else {
-                format!("SSH tunnel through {} failed: {}", gateway, message)
-            });
-        }
-        // ssh listens on the local port only once authentication has succeeded.
-        if TcpStream::connect_timeout(&local, Duration::from_millis(200)).is_ok() {
-            return Ok(SshTunnel { child, local_port });
-        }
-        if Instant::now() >= deadline {
-            close_tunnel(child);
-            return Err(format!(
-                "SSH tunnel through {} did not open within {} seconds",
-                gateway,
-                timeout.as_secs()
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-/// Stop a tunnel's ssh process and reap it.
-pub fn close_tunnel(mut child: Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 /// Standard `build_ssh_args` wrapper for backward compatibility with existing tests.
 pub fn build_ssh_args(conn: &Connection) -> Vec<String> {
     build_ssh_args_with_identity(conn, None)
@@ -513,15 +379,46 @@ pub fn build_terminal_command(
 
 /// Spawns an `xfreerdp3` RDP session detached from parent process group.
 pub fn launch_rdp(conn: &Connection, password: Option<&str>) -> Result<Child, String> {
-    check_launch_host(conn)?;
+    launch_rdp_with_proxy(conn, password, None)
+}
 
+pub(crate) fn launch_rdp_with_proxy(
+    conn: &Connection,
+    password: Option<&str>,
+    proxy_port: Option<u16>,
+) -> Result<Child, String> {
+    check_launch_host(conn)?;
+    conn.advanced_settings.validate_rdp_gateway()?;
+    let password = password.filter(|pass| !pass.is_empty());
+    let mut child = rdp_command(conn, password.is_some(), proxy_port)
+        .spawn()
+        .map_err(|e| format!("Failed to spawn xfreerdp3 process: {}", e))?;
+
+    if let Some(pass) = password {
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            if let Err(error) = writeln!(stdin, "{}", pass) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed to send RDP credentials: {}", error));
+            }
+        }
+    }
+
+    Ok(child)
+}
+
+fn rdp_command(conn: &Connection, has_password: bool, proxy_port: Option<u16>) -> Command {
     let mut args = build_rdp_args(conn, None);
-    let has_password = password.map(|p| !p.is_empty()).unwrap_or(false);
+    let mut cmd = Command::new("xfreerdp3");
+    if let Some(port) = proxy_port {
+        args.push(format!("/proxy:http://127.0.0.1:{}", port));
+        // FreeRDP can bypass an explicit proxy if the server is listed in NO_PROXY.
+        cmd.env_remove("NO_PROXY").env_remove("no_proxy");
+    }
     if has_password {
         args.push("/from-stdin:force".to_string());
     }
-
-    let mut cmd = Command::new("xfreerdp3");
 
     cmd.args(&args)
         .stdin(if has_password {
@@ -538,22 +435,7 @@ pub fn launch_rdp(conn: &Connection, password: Option<&str>) -> Result<Child, St
         cmd.process_group(0);
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn xfreerdp3 process: {}", e))?;
-
-    if let Some(pass) = password.filter(|p| !p.is_empty()) {
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            if let Err(error) = writeln!(stdin, "{}", pass) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("Failed to send RDP credentials: {}", error));
-            }
-        }
-    }
-
-    Ok(child)
+    cmd
 }
 
 /// Launches an SSH session in an available terminal emulator with an optional SSH identity key file.
@@ -657,20 +539,13 @@ pub fn build_vnc_args(conn: &Connection) -> Vec<String> {
         ));
     }
 
-    let resolved_port = conn.resolve_port();
-    let port_to_use = if resolved_port == 0 {
-        5900
-    } else {
-        resolved_port
-    };
-    args.push(format_host_port(&conn.host, port_to_use));
+    args.push(format!(
+        "{}::{}",
+        bracket_ipv6(conn.host.trim()),
+        conn.resolve_port()
+    ));
 
     args
-}
-
-/// Per-user runtime directory (tmpfs, cleared at logout) for VNC password files, else the temp dir.
-fn vnc_password_dir() -> PathBuf {
-    dirs::runtime_dir().unwrap_or_else(env::temp_dir)
 }
 
 pub fn launch_vnc(conn: &Connection, password: Option<&str>) -> Result<Child, String> {
@@ -684,67 +559,8 @@ pub fn launch_vnc_with_binary(
 ) -> Result<Child, String> {
     check_launch_host(conn)?;
 
-    let mut args = build_vnc_args(conn);
-
-    // Check if we have a password
-    let mut temp_file_path = None;
-
-    if let Some(pass) = password.filter(|p| !p.is_empty()) {
-        if find_binary_in_path("vncpasswd").is_none() {
-            return Err("The 'vncpasswd' tool is required for VNC password authentication but was not found on PATH.".to_string());
-        }
-
-        // Use vncpasswd -f to encrypt the password
-        let mut vncpasswd = Command::new("vncpasswd")
-            .arg("-f")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("Failed to run vncpasswd: {}", e))?;
-
-        {
-            use std::io::Write;
-            if let Some(mut stdin) = vncpasswd.stdin.take() {
-                let _ = stdin.write_all(pass.as_bytes());
-                let _ = stdin.write_all(b"\n");
-                let _ = stdin.write_all(pass.as_bytes());
-                let _ = stdin.write_all(b"\n");
-            }
-        }
-
-        let output = vncpasswd
-            .wait_with_output()
-            .map_err(|e| format!("vncpasswd failed: {}", e))?;
-        if !output.status.success() {
-            return Err("vncpasswd failed to generate obfuscated password".to_string());
-        }
-        use std::io::Write;
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("ver_vnc_").suffix(".pwd");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(std::fs::Permissions::from_mode(0o600));
-        }
-        let mut temp_file = builder
-            .tempfile_in(vnc_password_dir())
-            .map_err(|e| format!("Failed to create VNC password file: {}", e))?;
-        temp_file
-            .write_all(&output.stdout)
-            .map_err(|e| format!("Failed to write VNC password file: {}", e))?;
-        let (_, path) = temp_file
-            .keep()
-            .map_err(|e| format!("Failed to keep VNC password file: {}", e))?;
-        let path_str = path.to_string_lossy().to_string();
-        args.push("-passwd".to_string());
-        args.push(path_str.clone());
-        temp_file_path = Some(path_str);
-    }
-
     let mut cmd = Command::new(vncviewer_bin);
-
-    cmd.args(&args)
+    cmd.args(build_vnc_args(conn))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -755,40 +571,74 @@ pub fn launch_vnc_with_binary(
         cmd.process_group(0);
     }
 
-    let child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(e) => {
-            if let Some(ref path) = temp_file_path {
-                let _ = std::fs::remove_file(path);
-            }
-            return Err(format!("Failed to spawn {} process: {}", vncviewer_bin, e));
-        }
-    };
+    // Keep the anonymous file open through spawn. The viewer owns the inherited descriptor
+    // for reconnects, and the kernel releases it even if VER quits first.
+    let _password_file = password
+        .filter(|pass| !pass.is_empty())
+        .map(|pass| configure_vnc_password(&mut cmd, pass))
+        .transpose()?;
 
-    // vncviewer reads the file whenever the server asks for authentication, including on
-    // reconnects, so keep it until the viewer has exited.
-    if let Some(path) = temp_file_path {
-        let child_pid = child.id();
-        std::thread::spawn(move || {
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                #[cfg(unix)]
-                {
-                    // SAFETY: signal 0 performs only an existence check on the process.
-                    if child_pid == 0 || unsafe { libc::kill(child_pid as i32, 0) } != 0 {
-                        break;
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    break;
-                }
-            }
-            let _ = std::fs::remove_file(&path);
-        });
+    cmd.spawn()
+        .map_err(|err| format!("Failed to spawn {} process: {}", vncviewer_bin, err))
+}
+
+fn configure_vnc_password(cmd: &mut Command, password: &str) -> Result<std::fs::File, String> {
+    use std::io::{Seek, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
+
+    let mut encoder = Command::new("vncpasswd")
+        .arg("-f")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("Could not start TigerVNC's vncpasswd: {}", err))?;
+    let wrote_password = writeln!(
+        encoder.stdin.take().expect("vncpasswd has piped stdin"),
+        "{}",
+        password
+    );
+    let output = encoder
+        .wait_with_output()
+        .map_err(|err| format!("vncpasswd failed: {}", err))?;
+    wrote_password.map_err(|err| format!("Could not send password to vncpasswd: {}", err))?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return Err("vncpasswd failed to generate an obfuscated password".into());
     }
 
-    Ok(child)
+    // SAFETY: the name is a terminated C string and a successful call returns a new fd.
+    let fd = unsafe { libc::memfd_create(c"ver-vnc-password".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(format!(
+            "Could not create VNC password buffer: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    // SAFETY: file owns fd and no other thread can close it before this call.
+    if unsafe { libc::fchmod(fd, 0o600) } != 0 {
+        return Err(format!(
+            "Could not protect VNC password buffer: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    file.write_all(&output.stdout)
+        .and_then(|_| file.rewind())
+        .map_err(|err| format!("Could not write VNC password buffer: {}", err))?;
+
+    let fd = file.as_raw_fd();
+    cmd.arg("-passwd").arg(format!("/proc/self/fd/{}", fd));
+    // SAFETY: this callback only invokes async-signal-safe fcntl in the forked child.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(file)
 }
 
 /// Spawns a `remote-viewer` SPICE session detached from parent process group.
@@ -921,6 +771,7 @@ mod tests {
                 rdp_multimon: true,
                 rdp_fullscreen: true,
                 rdp_audio: true,
+                rdp_gateway: "gw.example.test:443".into(),
                 rdp_cert_handling: RdpCertHandling::Ignore,
                 ..Default::default()
             },
@@ -936,6 +787,8 @@ mod tests {
         assert!(args.contains(&"/cert:ignore".to_string()));
         assert!(args.contains(&"/dynamic-resolution".to_string()));
         assert!(args.contains(&"+clipboard".to_string()));
+        assert!(!args.contains(&"-clipboard".to_string()));
+        assert!(args.contains(&"/gateway:g:gw.example.test:443".to_string()));
         assert!(args.contains(&"/bpp:32".to_string()));
         assert!(args.contains(&"/multimon".to_string()));
         assert!(args.contains(&"/f".to_string()));
@@ -953,6 +806,8 @@ mod tests {
 
         let args = build_rdp_args(&conn, None);
         assert!(args.contains(&"/v:10.0.0.1:3389".to_string()));
+        assert!(args.contains(&"-clipboard".to_string()));
+        assert!(!args.contains(&"+clipboard".to_string()));
     }
 
     #[test]
@@ -1110,37 +965,24 @@ mod tests {
     }
 
     #[test]
-    fn test_launch_vnc_cleans_temp_file_on_spawn_failure() {
-        let mut conn = Connection::new_with_protocol(Protocol::Vnc);
-        conn.host = "127.0.0.1".to_string();
-        conn.port = 5900;
-
-        let temp_before = std::fs::read_dir(vnc_password_dir())
-            .map(|entries| {
-                entries
-                    .filter_map(|e| e.ok())
-                    .filter(|e| e.file_name().to_string_lossy().starts_with("ver_vnc_"))
-                    .count()
-            })
-            .unwrap_or(0);
-
-        let res = launch_vnc_with_binary(
-            &conn,
-            Some("dummy_password"),
-            "__ver_nonexistent_vncviewer_bin__",
+    fn vnc_viewer_can_reopen_its_anonymous_password_file() {
+        if find_binary_in_path("vncpasswd").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let viewer = shim(
+            dir.path(),
+            r#"test "$2" = -passwd && test "$(wc -c < "$3")" = 8 && test "$(wc -c < "$3")" = 8"#,
         );
-        assert!(res.is_err());
-
-        let temp_after = std::fs::read_dir(vnc_password_dir())
-            .map(|entries| {
-                entries
-                    .filter_map(|e| e.ok())
-                    .filter(|e| e.file_name().to_string_lossy().starts_with("ver_vnc_"))
-                    .count()
-            })
-            .unwrap_or(0);
-
-        assert_eq!(temp_after, temp_before);
+        let conn = Connection {
+            host: "127.0.0.1".into(),
+            ..Connection::new_with_protocol(Protocol::Vnc)
+        };
+        let mut child = launch_vnc_with_binary(&conn, Some("dummy_password"), &viewer).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(
+            launch_vnc_with_binary(&conn, Some("dummy_password"), "/nonexistent/viewer").is_err()
+        );
     }
 
     #[test]
@@ -1186,19 +1028,7 @@ mod tests {
         let args = build_vnc_args(&conn);
         assert!(args.contains(&"-Shared".to_string()));
         assert!(args.contains(&"-PreferredEncoding=Tight".to_string()));
-        assert!(args.contains(&"192.168.1.100:5900".to_string()));
-    }
-
-    fn tunneled_rdp() -> Connection {
-        let mut conn = Connection {
-            protocol: Protocol::Rdp,
-            host: "fe80::5".into(),
-            port: 3390,
-            ..Default::default()
-        };
-        conn.advanced_settings.ssh_tunnel_host = "me@gateway:2222".into();
-        conn.advanced_settings.ssh_tunnel_identity_file = "/keys/gw".into();
-        conn
+        assert!(args.contains(&"192.168.1.100::5900".to_string()));
     }
 
     fn shim(dir: &std::path::Path, script: &str) -> String {
@@ -1236,58 +1066,33 @@ mod tests {
     }
 
     #[test]
-    fn test_build_tunnel_args() {
-        let args = build_tunnel_args(&tunneled_rdp(), 40000).unwrap();
-        let joined = args.join(" ");
-        assert!(joined.starts_with("-N -o ExitOnForwardFailure=yes -o BatchMode=yes"));
-        assert!(joined.contains("-L 127.0.0.1:40000:[fe80::5]:3390"));
-        assert!(joined.ends_with("-p 2222 -i /keys/gw -- me@gateway"));
-    }
-
-    #[test]
-    fn test_viewer_connects_to_the_tunnel_port() {
-        let viewer = through_tunnel(&tunneled_rdp(), 40000);
-        assert_eq!((viewer.host.as_str(), viewer.port), ("127.0.0.1", 40000));
-        assert!(!viewer.uses_ssh_tunnel());
-        assert!(build_rdp_args(&viewer, None).contains(&"/v:127.0.0.1:40000".to_string()));
-    }
-
-    #[test]
-    fn test_tunnel_reports_ssh_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let ssh = shim(
-            dir.path(),
-            "echo 'Permission denied (publickey).' >&2; exit 255",
+    fn vnc_explicit_ports_support_low_numbers_and_ipv6() {
+        let mut conn = Connection::new_with_protocol(Protocol::Vnc);
+        conn.host = "vnc.example.test".into();
+        conn.port = 80;
+        assert_eq!(
+            build_vnc_args(&conn).last().unwrap(),
+            "vnc.example.test::80"
         );
-        let err = open_ssh_tunnel_with(&tunneled_rdp(), &ssh, 1, Duration::from_secs(5))
-            .err()
-            .unwrap();
-        assert!(err.contains("Permission denied (publickey)"), "{}", err);
+        conn.host = "2001:db8::1".into();
+        assert_eq!(build_vnc_args(&conn).last().unwrap(), "[2001:db8::1]::80");
     }
 
     #[test]
-    fn test_tunnel_is_ready_once_its_port_listens() {
-        let dir = tempfile::tempdir().unwrap();
-        let ssh = shim(dir.path(), "exec sleep 30");
-        // Stands in for the port ssh would listen on after authenticating.
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let tunnel =
-            open_ssh_tunnel_with(&tunneled_rdp(), &ssh, port, Duration::from_secs(5)).unwrap();
-        assert_eq!(tunnel.local_port, port);
-        close_tunnel(tunnel.child);
-    }
+    fn rdp_proxy_keeps_the_original_server_and_certificate_policy() {
+        let mut conn = Connection::new_with_protocol(Protocol::Rdp);
+        conn.host = "rdp.example.test".into();
+        conn.port = 3391;
 
-    #[test]
-    fn test_tunnel_times_out_and_stops_ssh() {
-        let dir = tempfile::tempdir().unwrap();
-        let ssh = shim(dir.path(), "exec sleep 30");
-        let port = free_local_port().unwrap();
-        let started = Instant::now();
-        let err = open_ssh_tunnel_with(&tunneled_rdp(), &ssh, port, Duration::from_millis(500))
-            .err()
-            .unwrap();
-        assert!(err.contains("did not open"), "{}", err);
-        assert!(started.elapsed() < Duration::from_secs(5));
+        for proxy_port in [40123, 40124] {
+            let cmd = rdp_command(&conn, true, Some(proxy_port));
+            let args: Vec<_> = cmd.get_args().collect();
+            assert!(args.contains(&std::ffi::OsStr::new("/v:rdp.example.test:3391")));
+            assert!(args.contains(&std::ffi::OsStr::new("/cert:tofu")));
+            assert!(args.contains(&std::ffi::OsStr::new(&format!(
+                "/proxy:http://127.0.0.1:{}",
+                proxy_port
+            ))));
+        }
     }
 }

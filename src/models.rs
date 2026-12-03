@@ -350,8 +350,8 @@ fn split_colons(spec: &str) -> Vec<&str> {
     parts
 }
 
-/// Bracket IPv6 literals for `ssh` forward specifications.
-fn bracket_ipv6(host: &str) -> String {
+/// Bracket IPv6 literals when writing a host followed by a port.
+pub(crate) fn bracket_ipv6(host: &str) -> String {
     if host.contains(':') && !host.starts_with('[') {
         format!("[{}]", host)
     } else {
@@ -541,6 +541,21 @@ pub fn validate_jump_hosts(jumps: &str) -> Result<(), String> {
 }
 
 impl AdvancedSettings {
+    pub(crate) fn validate_rdp_gateway(&self) -> Result<(), String> {
+        // FreeRDP treats commas as separators between /gateway suboptions.
+        if self
+            .rdp_gateway
+            .trim()
+            .chars()
+            .any(|c| c == ',' || c.is_whitespace() || c.is_control())
+        {
+            return Err(
+                "RD Gateway must be a single hostname or IP address with an optional port".into(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn sanitize(&mut self) -> bool {
         let mut modified = false;
         if !matches!(self.color_depth, 0 | 8 | 16 | 24 | 32) {
@@ -687,6 +702,9 @@ impl Connection {
         }
         self.validate_mac()?;
         let adv = &self.advanced_settings;
+        if matches!(self.protocol, Protocol::Rdp | Protocol::Xrdp) {
+            adv.validate_rdp_gateway()?;
+        }
         if !adv.ssh_jump_host.trim().is_empty() {
             validate_jump_hosts(adv.ssh_jump_host.trim())?;
         }
@@ -812,12 +830,7 @@ pub fn sanitize_connections(connections: &mut [Connection]) {
 
 /// Format a host and port string, enclosing IPv6 literals in brackets `[...]`.
 pub fn format_host_port(host: &str, port: u16) -> String {
-    let trimmed = host.trim();
-    if trimmed.contains(':') && !trimmed.starts_with('[') {
-        format!("[{}]:{}", trimmed, port)
-    } else {
-        format!("{}:{}", trimmed, port)
-    }
+    format!("{}:{}", bracket_ipv6(host.trim()), port)
 }
 
 fn default_theme() -> String {
@@ -855,6 +868,20 @@ impl Default for AppConfig {
 pub const MAX_RECENT_CONNECTIONS: usize = 5;
 
 impl AppConfig {
+    pub(crate) fn auto_connect_target<'a>(
+        &self,
+        connections: &'a [Connection],
+    ) -> Option<&'a Connection> {
+        if !self.auto_connect_last {
+            return None;
+        }
+        // Older histories can point at a temporary Quick Connect profile.
+        let last_id = self.last_connected_id.as_ref()?;
+        std::iter::once(last_id)
+            .chain(&self.recent_connection_ids)
+            .find_map(|id| connections.iter().find(|conn| &conn.id == id))
+    }
+
     /// Record a launch as the last connection and move it to the front of the recent list.
     pub fn record_recent(&mut self, id: &str) {
         self.last_connected_id = Some(id.to_string());
@@ -1166,6 +1193,24 @@ mod tests {
         let config: AppConfig = serde_json::from_str(r#"{"last_connected_id": "a"}"#).unwrap();
         assert!(config.recent_connection_ids.is_empty());
         assert_eq!(config.last_connected_id.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn auto_connect_recovers_the_most_recent_saved_profile_from_older_history() {
+        let profiles = [Connection::default(), Connection::default()];
+        let mut config = AppConfig {
+            auto_connect_last: true,
+            ..Default::default()
+        };
+        config.record_recent(&profiles[0].id);
+        config.record_recent(&profiles[1].id);
+        config.record_recent("old-temporary-id");
+        assert_eq!(config.auto_connect_target(&profiles), Some(&profiles[1]));
+        assert!(config.auto_connect_target(&[]).is_none());
+        config.last_connected_id = Some(profiles[0].id.clone());
+        assert_eq!(config.auto_connect_target(&profiles), Some(&profiles[0]));
+        config.auto_connect_last = false;
+        assert!(config.auto_connect_target(&profiles).is_none());
     }
 
     #[test]

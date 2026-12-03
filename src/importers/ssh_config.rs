@@ -87,14 +87,10 @@ pub fn import_ssh_config_content(content: &str) -> Result<Vec<Connection>, Impor
     let mut connections = Vec::new();
 
     for block in blocks {
-        let host = block
+        let hostname = block
             .hostname
-            .or(global_defaults.hostname.clone())
-            .unwrap_or_else(|| block.aliases.first().cloned().unwrap_or_default());
-
-        if host.is_empty() {
-            continue;
-        }
+            .as_deref()
+            .or(global_defaults.hostname.as_deref());
 
         let user = block
             .user
@@ -121,6 +117,10 @@ pub fn import_ssh_config_content(content: &str) -> Result<Vec<Connection>, Impor
         forwards.extend(global_defaults.forwards.iter().cloned());
 
         for alias in block.aliases {
+            let host = hostname.unwrap_or(&alias).to_string();
+            if host.is_empty() {
+                continue;
+            }
             let adv = AdvancedSettings {
                 ssh_identity_file: expanded_identity.clone(),
                 ssh_jump_host: jump_host.clone(),
@@ -132,7 +132,7 @@ pub fn import_ssh_config_content(content: &str) -> Result<Vec<Connection>, Impor
                 id: uuid::Uuid::new_v4().to_string(),
                 name: alias,
                 protocol: Protocol::Ssh,
-                host: host.clone(),
+                host,
                 port,
                 username: user.clone(),
                 mac_address: String::new(),
