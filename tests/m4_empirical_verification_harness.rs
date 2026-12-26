@@ -164,12 +164,28 @@ fn test_terminal_emulator_path_resolution_and_stdio_flags() {
                 assert_eq!(args[0], "-e");
                 assert_eq!(args[1], "ssh -- alice@test.server.org");
             }
-            "wezterm" => {
+            "wezterm" | "wezterm.exe" => {
                 assert_eq!(args[0], "start");
                 assert_eq!(args[1], "--");
                 assert_eq!(args[2], "ssh");
                 assert_eq!(args[3], "--");
                 assert_eq!(args[4], "alice@test.server.org");
+            }
+            "wt" | "wt.exe" => {
+                assert_eq!(args[0], "new-tab");
+                assert_eq!(args[1], "--");
+                assert_eq!(args[2], "ssh");
+                assert_eq!(args[3], "--");
+                assert_eq!(args[4], "alice@test.server.org");
+            }
+            "ssh" | "ssh.exe" => {
+                assert_eq!(args, ["--", "alice@test.server.org"]);
+            }
+            "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe" => {
+                assert_eq!(args[0], "-NoLogo");
+                assert_eq!(args[1], "-Command");
+                assert_eq!(args[2], "&");
+                assert_eq!(args[3], "ssh");
             }
             _ => {
                 assert_eq!(args[0], "-e");
@@ -180,13 +196,18 @@ fn test_terminal_emulator_path_resolution_and_stdio_flags() {
         }
     }
 
-    // Verify find_binary_in_path finds sh/bash
-    let sh_path = find_binary_in_path("sh");
+    // Verify find_binary_in_path finds a standard system shell
+    #[cfg(unix)]
+    let shell_bin = "sh";
+    #[cfg(windows)]
+    let shell_bin = "cmd";
+    let shell_path = find_binary_in_path(shell_bin);
     assert!(
-        sh_path.is_some(),
-        "System binary 'sh' should be found in PATH"
+        shell_path.is_some(),
+        "System binary '{}' should be found in PATH",
+        shell_bin
     );
-    assert!(sh_path.unwrap().is_file());
+    assert!(shell_path.unwrap().is_file());
 
     // Verify detect_terminal_emulator returns Some or None cleanly without panicking
     let detected = detect_terminal_emulator();
