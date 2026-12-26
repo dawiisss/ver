@@ -5,6 +5,7 @@ use crate::models::{pinned_connections, recent_connections, AppConfig, Connectio
 
 const UNREGISTERED: u8 = 0;
 const AVAILABLE: u8 = 1;
+#[cfg(unix)]
 const OFFLINE: u8 = 2;
 static TRAY_STATUS: AtomicU8 = AtomicU8::new(UNREGISTERED);
 

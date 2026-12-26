@@ -287,6 +287,8 @@ impl ActiveSession {
             };
 
             if let Some(pid) = pid {
+                #[cfg(not(unix))]
+                let _ = pid;
                 for _ in 0..15 {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                     let mut guard = child_arc.lock().unwrap();
