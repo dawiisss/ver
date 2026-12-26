@@ -1,1471 +1,2252 @@
-use gtk::gdk;
-use gtk::gio;
-use gtk::glib;
-use gtk::prelude::*;
-use libadwaita as adw;
-use libadwaita::prelude::*;
-use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::importers::{merge_imported_connections_with_conflicts, ImportConflictStrategy};
-use crate::models::{recent_connections, AppConfig, Connection, Protocol};
-use crate::network;
-use crate::prober::{self, HostStatus};
-use crate::secrets;
-use crate::storage;
-use crate::tray;
-use crate::ui::discovery::{DiscoveredService, DiscoveryDialog};
-use crate::ui::editor::ConnectionEditor;
-use crate::ui::export_dialog::ExportDialog;
-use crate::ui::import_dialog::ImportDialog;
-use crate::ui::preferences::{apply_theme, PreferencesWindow};
-use crate::ui::quick_connect::QuickConnectDialog;
-use crate::ui::session::{self, ActiveSession};
-use crate::ui::shortcuts::ShortcutsDialog;
-use crate::ui::sidebar::{
-    create_connection_row, find_row, set_row_status_dot, setup_filtering, setup_group_headers,
-    setup_sorting, update_connection_row, STATUS_DOT_CSS,
+use iced::alignment::Vertical;
+use iced::keyboard::{self, key::Named, Key, Modifiers};
+use iced::mouse;
+use iced::widget::{
+    button, column, container, mouse_area, operation, row, rule, space, stack, text, tooltip,
+};
+use iced::{
+    clipboard, event, system, window, Alignment, Element, Event, Length, Subscription, Task, Theme,
 };
 
-pub struct AppWindowState {
+use crate::importers::{export_connections_json, export_rdp_file, merge_imported_connections};
+use crate::launcher::{self, SshTunnel};
+use crate::models::{recent_connections, AppConfig, Connection, Protocol};
+use crate::network;
+use crate::prober::{probe_host_async, spawn_batch_probe, HostStatus};
+use crate::secrets;
+use crate::storage;
+use crate::tray::{self, TrayMessage};
+use crate::ui::components::{
+    info_banner, modal_overlay, toast_stack, toolbar_icon_button, ToastItem,
+};
+use crate::ui::credentials_dialog::{CredentialsMessage, CredentialsPrompt};
+use crate::ui::discovery::{DiscoveryMessage, DiscoveryModalState, ScanEvent};
+use crate::ui::editor::{ConnectionEditor, EditorMessage};
+use crate::ui::export_dialog::{ExportDialog, ExportMessage};
+use crate::ui::icons::{colored_icon, icon, IconKind};
+use crate::ui::import_dialog::{ImportDialog, ImportMessage};
+use crate::ui::preferences::{PreferencesMessage, PreferencesWindow};
+use crate::ui::quick_connect::{self, QuickConnectDialog, QuickConnectMessage};
+use crate::ui::session::{
+    self, ActiveSession, ExternalSessionEvent, FailedSession, PendingTunnel, SessionBusEvent,
+    SessionViewMessage,
+};
+use crate::ui::shortcuts::ShortcutsDialog;
+use crate::ui::sidebar::{self, SidebarMessage};
+use crate::ui::theme::{self, VerColors};
+
+#[derive(Debug, Clone)]
+pub enum ActiveModal {
+    QuickConnect(QuickConnectDialog),
+    Credentials(Box<CredentialsPrompt>),
+    Discovery(DiscoveryModalState),
+    Import(ImportDialog),
+    Export(ExportDialog),
+    Preferences,
+    Shortcuts,
+    About,
+    ConfirmDelete { conn_id: String, conn_name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RightPane {
+    Welcome,
+    Editor,
+    Session(String),
+}
+
+#[derive(Clone)]
+pub struct AppBoot {
     pub connections: Vec<Connection>,
+    pub config: AppConfig,
+    pub tray_rx: Option<async_channel::Receiver<TrayMessage>>,
+    pub system_dark: bool,
+}
+
+pub struct VerApp {
+    pub connections: Vec<Connection>,
+    pub config: AppConfig,
     pub selected_id: Option<String>,
     pub search_query: String,
-    pub config: Rc<RefCell<AppConfig>>,
-    pub active_sessions: HashMap<String, ActiveSession>,
+    pub editor: Option<ConnectionEditor>,
+    pub right_pane: RightPane,
+    pub modal: Option<ActiveModal>,
     pub host_statuses: HashMap<String, HostStatus>,
-    /// Connections whose SSH tunnel is still opening.
-    pub(crate) pending_tunnels: HashMap<String, session::PendingTunnel>,
+    pub active_sessions: HashMap<String, ActiveSession>,
+    pub failed_sessions: HashMap<String, FailedSession>,
+    pub pending_tunnels: HashMap<String, PendingTunnel>,
+    pub toasts: Vec<ToastItem>,
+    pub corrupt_banner: Option<String>,
+    pub system_dark: bool,
+    pub window_id: Option<window::Id>,
+    password_gen: u64,
+    next_toast_id: u64,
+    next_session_token: u64,
+    tray_rx: Option<async_channel::Receiver<TrayMessage>>,
+    session_tx: async_channel::Sender<SessionBusEvent>,
+    session_rx: async_channel::Receiver<SessionBusEvent>,
+    discovery_tx: async_channel::Sender<(u64, ScanEvent)>,
+    discovery_rx: async_channel::Receiver<(u64, ScanEvent)>,
+    probe_tx: async_channel::Sender<(String, HostStatus)>,
+    probe_rx: async_channel::Receiver<(String, HostStatus)>,
 }
 
-pub struct MainWindow {
-    pub connections: Vec<Connection>,
-    pub selected_id: Option<String>,
-    pub search_filter: String,
-    pub config: AppConfig,
-    pub window: Option<adw::ApplicationWindow>,
-}
+/// Type alias preserved for backward compatibility with existing tests.
+pub type MainWindow = VerApp;
 
-fn commit_connections<T>(
-    state: &Rc<RefCell<AppWindowState>>,
-    toast: &adw::ToastOverlay,
-    update: impl FnOnce(&mut Vec<Connection>) -> T,
-) -> Option<T> {
-    let result = storage::update_connections(&mut state.borrow_mut().connections, update);
-    match result {
-        Ok(value) => {
-            let st = state.borrow();
-            tray::update_launch_menu(&st.config.borrow(), &st.connections);
-            Some(value)
-        }
-        Err(error) => {
-            toast.add_toast(adw::Toast::new(&format!(
-                "Connections were not saved: {:#}",
-                error
-            )));
-            None
-        }
+#[derive(Clone)]
+pub struct TunnelBox(pub Arc<Mutex<Option<SshTunnel>>>);
+
+impl std::fmt::Debug for TunnelBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TunnelBox(..)")
     }
 }
 
-async fn save_password(id: &str, password: &str, toast: &adw::ToastOverlay) -> bool {
-    let result = if password.is_empty() {
-        secrets::delete_password(id).await
-    } else {
-        secrets::set_password(id, password).await
-    };
-    match result {
-        Ok(()) => true,
-        Err(error) => {
-            toast.add_toast(adw::Toast::new(&format!(
-                "Connection settings saved, but the password change failed: {:#}",
-                error
-            )));
-            false
-        }
-    }
+#[derive(Debug, Clone)]
+pub enum Message {
+    WindowOpened(window::Id),
+    WindowClosed(window::Id),
+    WindowCloseRequested(window::Id),
+    DragWindow,
+    DragResizeWindow(window::Direction),
+    MinimizeWindow,
+    ToggleMaximizeWindow,
+    CloseWindowButton,
+    SystemThemeChanged(iced::theme::Mode),
+    Sidebar(SidebarMessage),
+    Editor(EditorMessage),
+    SessionView(SessionViewMessage),
+    QuickConnect(QuickConnectMessage),
+    Credentials(CredentialsMessage),
+    Discovery(DiscoveryMessage),
+    Import(ImportMessage),
+    Export(ExportMessage),
+    Preferences(PreferencesMessage),
+    OpenModal(ModalKind),
+    CloseModal,
+    ConfirmDelete,
+    DismissCorruptBanner,
+    DismissToast(u64),
+    RefreshProbes,
+    ProbeUpdate(String, HostStatus),
+    WolPollFinished {
+        conn_id: String,
+        conn_name: String,
+        status: HostStatus,
+    },
+    PasswordLoaded {
+        conn_id: String,
+        generation: u64,
+        result: Result<Option<String>, String>,
+    },
+    LaunchPasswordLoaded {
+        conn: Connection,
+        result: Result<Option<String>, String>,
+    },
+    TunnelOpened {
+        conn: Connection,
+        pass: String,
+        result: Result<TunnelBox, String>,
+    },
+    SessionEvent(SessionBusEvent),
+    Tray(TrayMessage),
+    BrowseResult {
+        target: BrowseTarget,
+        path: Option<PathBuf>,
+    },
+    Shortcut(ShortcutAction),
+    Quit,
 }
 
-fn launch_with_stored_password<F>(conn: Connection, launch: Rc<F>, toast: &adw::ToastOverlay)
-where
-    F: Fn(Connection, String) + 'static,
-{
-    if conn.protocol == Protocol::Ssh {
-        launch(conn, String::new());
-        return;
-    }
-    let toast = toast.clone();
-    glib::MainContext::default().spawn_local(async move {
-        match secrets::get_password(&conn.id).await {
-            Ok(password) => launch(conn, password.unwrap_or_default()),
-            Err(error) => toast.add_toast(adw::Toast::new(&format!(
-                "Could not load password. Enter it in the editor to connect: {:#}",
-                error
-            ))),
-        }
-    });
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModalKind {
+    QuickConnect,
+    Discovery,
+    Import,
+    Export,
+    Preferences,
+    Shortcuts,
+    About,
 }
 
-impl MainWindow {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowseTarget {
+    RdpSharedFolder,
+    SshIdentityFile,
+    SshTunnelIdentityFile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutAction {
+    QuickConnect,
+    NewConnection,
+    SaveEditor,
+    FocusSearch,
+    SelectPrev,
+    SelectNext,
+    Preferences,
+    Discovery,
+    Import,
+    Export,
+    Refresh,
+    Quit,
+    ConnectSelected,
+    DeleteSelected,
+    TogglePinSelected,
+    Shortcuts,
+    Escape,
+}
+
+impl VerApp {
+    /// Headless constructor (used by unit and integration tests).
     pub fn new(connections: Vec<Connection>, config: AppConfig) -> Self {
+        let (session_tx, session_rx) = async_channel::bounded(512);
+        let (discovery_tx, discovery_rx) = async_channel::bounded(512);
+        let (probe_tx, probe_rx) = async_channel::bounded(512);
+        let corrupt_banner = if storage::was_corrupt_backup_failed() {
+            Some(
+                "Warning: connections.json was corrupt and could not be backed up automatically."
+                    .to_string(),
+            )
+        } else if storage::was_corrupt_backup_created() {
+            Some(
+                "Notice: connections.json was unreadable and backed up before resetting."
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+
         Self {
             connections,
-            selected_id: None,
-            search_filter: String::new(),
             config,
-            window: None,
+            selected_id: None,
+            search_query: String::new(),
+            editor: None,
+            right_pane: RightPane::Welcome,
+            modal: None,
+            host_statuses: HashMap::new(),
+            active_sessions: HashMap::new(),
+            failed_sessions: HashMap::new(),
+            pending_tunnels: HashMap::new(),
+            toasts: Vec::new(),
+            corrupt_banner,
+            system_dark: theme::detect_system_dark(),
+            window_id: None,
+            password_gen: 0,
+            next_toast_id: 1,
+            next_session_token: 1,
+            tray_rx: None,
+            session_tx,
+            session_rx,
+            discovery_tx,
+            discovery_rx,
+            probe_tx,
+            probe_rx,
         }
     }
 
-    pub fn filtered_connections(&self) -> Vec<&Connection> {
-        if self.search_filter.is_empty() {
-            self.connections.iter().collect()
-        } else {
-            let filter = self.search_filter.to_lowercase();
-            self.connections
-                .iter()
-                .filter(|c| {
-                    c.name.to_lowercase().contains(&filter)
-                        || c.host.to_lowercase().contains(&filter)
-                        || c.group.to_lowercase().contains(&filter)
-                        || c.username.to_lowercase().contains(&filter)
-                        || c.protocol.as_str().contains(&filter)
-                })
-                .collect()
+    pub fn main_window_settings() -> window::Settings {
+        let icon = tray::decode_rgba_png(include_bytes!("../../data/io.github.dawiisss.ver.png"))
+            .and_then(|(w, h, rgba)| window::icon::from_rgba(rgba, w, h).ok());
+        window::Settings {
+            size: iced::Size::new(1120.0, 740.0),
+            min_size: Some(iced::Size::new(820.0, 560.0)),
+            decorations: false,
+            icon,
+            exit_on_close_request: false,
+            ..Default::default()
         }
     }
 
-    pub fn grouped_connections(&self) -> BTreeMap<String, Vec<&Connection>> {
-        let mut groups = BTreeMap::new();
-        for conn in self.filtered_connections() {
-            groups
-                .entry(conn.group.clone())
-                .or_insert_with(Vec::new)
-                .push(conn);
+    fn open_or_focus_window(&mut self) -> Task<Message> {
+        if let Some(id) = self.window_id {
+            return window::gain_focus(id);
         }
-        groups
+        let (id, task) = window::open(Self::main_window_settings());
+        self.window_id = Some(id);
+        task.map(Message::WindowOpened)
+    }
+
+    pub fn boot(boot: AppBoot) -> (Self, Task<Message>) {
+        let mut app = Self::new(boot.connections, boot.config);
+        app.tray_rx = boot.tray_rx;
+        app.system_dark = boot.system_dark;
+
+        tray::update_launch_menu(&app.config, &app.connections);
+
+        let open_task = app.open_or_focus_window();
+        let mut tasks = vec![open_task, system::theme().map(Message::SystemThemeChanged)];
+
+        app.trigger_probes();
+
+        // Select first connection if available
+        let first_id = {
+            let mut sorted: Vec<&Connection> = app.connections.iter().collect();
+            sorted.sort_by(|a, b| sidebar::compare_connections(a, b));
+            sorted.first().map(|c| c.id.clone())
+        };
+        if let Some(id) = first_id {
+            tasks.push(app.select_connection(id));
+        }
+
+        // Auto-connect last session if enabled (falling back to recent saved sessions)
+        if let Some(conn) = app.config.auto_connect_target(&app.connections).cloned() {
+            tasks.push(app.begin_launch_saved(conn));
+        }
+
+        (app, Task::batch(tasks))
+    }
+
+    pub fn title(&self) -> String {
+        "VER — Very Easy Remote Manager".to_string()
+    }
+
+    pub fn title_window(&self, _window: window::Id) -> String {
+        self.title()
+    }
+
+    pub fn theme(&self) -> Theme {
+        theme::resolve_theme(&self.config.theme, self.system_dark)
+    }
+
+    pub fn theme_window(&self, _window: window::Id) -> Theme {
+        self.theme()
+    }
+
+    pub fn view_window(&self, _window: window::Id) -> Element<'_, Message> {
+        self.view()
     }
 
     pub fn set_search_filter(&mut self, query: &str) {
-        self.search_filter = query.to_string();
+        self.search_query = query.to_string();
     }
 
-    pub fn set_theme(&mut self, theme: &str) {
-        self.config.theme = theme.to_string();
-        apply_theme(theme);
+    pub fn set_theme(&mut self, theme_name: &str) {
+        self.config.theme = theme_name.to_string();
     }
 
-    /// Build and present GTK4 / Libadwaita ApplicationWindow interface.
-    pub fn build_ui(
-        app: &adw::Application,
-        connections: Vec<Connection>,
-        config: AppConfig,
-    ) -> adw::ApplicationWindow {
-        // Load custom CSS for reachability status dots
-        let css_provider = gtk::CssProvider::new();
-        css_provider.load_from_data(STATUS_DOT_CSS);
-        if let Some(display) = gdk::Display::default() {
-            gtk::style_context_add_provider_for_display(
-                &display,
-                &css_provider,
-                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-            );
+    pub fn filtered_connections(&self) -> Vec<&Connection> {
+        self.connections
+            .iter()
+            .filter(|c| sidebar::matches_query(c, &self.search_query))
+            .collect()
+    }
+
+    pub fn grouped_connections(&self) -> BTreeMap<String, Vec<&Connection>> {
+        let mut map: BTreeMap<String, Vec<&Connection>> = BTreeMap::new();
+        for conn in self.filtered_connections() {
+            map.entry(conn.effective_group().to_string())
+                .or_default()
+                .push(conn);
         }
+        map
+    }
 
-        let state = Rc::new(RefCell::new(AppWindowState {
-            connections,
-            selected_id: None,
-            search_query: String::new(),
-            config: Rc::new(RefCell::new(config)),
-            active_sessions: HashMap::new(),
-            host_statuses: HashMap::new(),
-            pending_tunnels: HashMap::new(),
-        }));
-
-        let window_title = adw::WindowTitle::builder()
-            .title("VER - Connection Manager")
-            .subtitle(format!("{} connections", state.borrow().connections.len()))
-            .build();
-
-        let header_bar = adw::HeaderBar::builder()
-            .title_widget(&window_title)
-            .build();
-
-        // Start pack buttons
-        let add_btn = gtk::Button::builder()
-            .icon_name("list-add-symbolic")
-            .tooltip_text("Add New Connection (Ctrl+N)")
-            .build();
-
-        let quick_btn = gtk::Button::builder()
-            .icon_name("tab-new-symbolic")
-            .tooltip_text("Quick Connect (Ctrl+K)")
-            .build();
-
-        let recent_menu = gio::Menu::new();
-        let recent_btn = gtk::MenuButton::builder()
-            .icon_name("document-open-recent-symbolic")
-            .tooltip_text("Recent Connections")
-            .menu_model(&recent_menu)
-            .build();
-
-        let search_toggle = gtk::ToggleButton::builder()
-            .icon_name("system-search-symbolic")
-            .tooltip_text("Search Connections (Ctrl+F)")
-            .build();
-
-        header_bar.pack_start(&add_btn);
-        header_bar.pack_start(&quick_btn);
-        header_bar.pack_start(&recent_btn);
-        header_bar.pack_start(&search_toggle);
-
-        // End pack buttons
-        let refresh_btn = gtk::Button::builder()
-            .icon_name("view-refresh-symbolic")
-            .tooltip_text("Refresh Reachability (F5)")
-            .build();
-
-        let discovery_btn = gtk::Button::builder()
-            .icon_name("network-workgroup-symbolic")
-            .tooltip_text("Discover Network Devices (Ctrl+D)")
-            .build();
-
-        let prefs_btn = gtk::Button::builder()
-            .icon_name("emblem-system-symbolic")
-            .tooltip_text("Preferences (Ctrl+,)")
-            .build();
-
-        let menu_btn = gtk::MenuButton::builder()
-            .icon_name("open-menu-symbolic")
-            .tooltip_text("Main Menu")
-            .build();
-
-        let menu = gio::Menu::new();
-        menu.append(Some("Quick Connect..."), Some("app.quick_connect"));
-        menu.append(Some("Import Connections..."), Some("app.import"));
-        menu.append(Some("Export Connections..."), Some("app.export"));
-        menu.append(Some("Refresh Reachability"), Some("app.refresh"));
-        menu.append(Some("Keyboard Shortcuts"), Some("app.shortcuts"));
-        menu.append(Some("Preferences"), Some("app.preferences"));
-        menu.append(Some("About VER"), Some("app.about"));
-        menu.append(Some("Quit"), Some("app.quit"));
-        menu_btn.set_menu_model(Some(&menu));
-
-        header_bar.pack_end(&menu_btn);
-        header_bar.pack_end(&prefs_btn);
-        header_bar.pack_end(&discovery_btn);
-        header_bar.pack_end(&refresh_btn);
-
-        // Search bar
-        let search_entry = gtk::SearchEntry::builder()
-            .placeholder_text("Quick search connections...")
-            .hexpand(true)
-            .build();
-
-        let search_clamp = adw::Clamp::builder()
-            .maximum_size(500)
-            .child(&search_entry)
-            .build();
-
-        let search_bar = gtk::SearchBar::builder()
-            .child(&search_clamp)
-            .search_mode_enabled(false)
-            .build();
-
-        search_bar.connect_entry(&search_entry);
-        search_toggle
-            .bind_property("active", &search_bar, "search-mode-enabled")
-            .bidirectional()
-            .build();
-
-        // Sidebar ListBox
-        let list_box = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::Single)
-            .css_classes(vec!["navigation-sidebar"])
-            .build();
-
-        let scrolled_sidebar = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .vscrollbar_policy(gtk::PolicyType::Automatic)
-            .child(&list_box)
-            .vexpand(true)
-            .build();
-
-        let sidebar_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        sidebar_box.append(&scrolled_sidebar);
-
-        // Content Pane (Welcome vs Editor)
-        let content_stack = gtk::Stack::builder()
-            .transition_type(gtk::StackTransitionType::Crossfade)
-            .build();
-
-        let status_add_btn = gtk::Button::builder()
-            .label("Add Connection")
-            .css_classes(vec!["suggested-action", "pill"])
-            .build();
-
-        let status_page = adw::StatusPage::builder()
-            .icon_name("computer-symbolic")
-            .title("No Connection Selected")
-            .description("Select a connection from the sidebar or press Ctrl+K for Quick Connect.")
-            .child(&status_add_btn)
-            .build();
-
-        let editor_container = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        editor_container.set_vexpand(true);
-        editor_container.set_hexpand(true);
-
-        content_stack.add_named(&status_page, Some("welcome"));
-        content_stack.add_named(&editor_container, Some("editor"));
-        let loading = adw::StatusPage::builder()
-            .title("Loading Connection")
-            .description("Retrieving the saved password…")
-            .child(&gtk::Spinner::builder().spinning(true).build())
-            .build();
-        content_stack.add_named(&loading, Some("loading"));
-
-        // External Session Tracker Container
-        let external_session_container = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        external_session_container.set_vexpand(true);
-        external_session_container.set_hexpand(true);
-        content_stack.add_named(&external_session_container, Some("external_session"));
-
-        content_stack.set_visible_child_name("welcome");
-
-        let paned = gtk::Paned::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .position(280)
-            .start_child(&sidebar_box)
-            .end_child(&content_stack)
-            .shrink_start_child(false)
-            .shrink_end_child(false)
-            .build();
-
-        let main_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        main_box.append(&header_bar);
-        main_box.append(&search_bar);
-        main_box.append(&paned);
-
-        let toast_overlay = adw::ToastOverlay::new();
-        toast_overlay.set_child(Some(&main_box));
-
-        if storage::was_corrupt_backup_failed() {
-            let toast = adw::Toast::new(
-                "A configuration file could not be read or backed up; VER will not save over it",
-            );
-            toast.set_timeout(10);
-            toast_overlay.add_toast(toast);
-        } else if storage::was_corrupt_backup_created() {
-            let toast = adw::Toast::new(
-                "Warning: Unreadable configuration data was skipped; backup created (.corrupt)",
-            );
-            toast.set_timeout(10);
-            toast_overlay.add_toast(toast);
+    fn push_toast(&mut self, message: impl Into<String>, is_error: bool) -> Task<Message> {
+        let id = self.next_toast_id;
+        self.next_toast_id = self.next_toast_id.wrapping_add(1);
+        self.toasts.push(ToastItem {
+            id,
+            message: message.into(),
+            is_error,
+        });
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
         }
-
-        let window = adw::ApplicationWindow::builder()
-            .application(app)
-            .title("VER - Connection Manager")
-            .icon_name("io.github.dawiisss.ver")
-            .default_width(900)
-            .default_height(650)
-            .content(&toast_overlay)
-            .build();
-
-        // Keep running in the tray when there is one; otherwise closing the window quits.
-        window.connect_close_request(move |win| {
-            if tray::is_available() {
-                win.set_visible(false);
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
-            }
-        });
-
-        // Shut down both tunnel launches and forwards already handed to a viewer.
-        let state_for_shutdown = state.clone();
-        app.connect_shutdown(move |_| {
-            session::shutdown_tunnels(&mut state_for_shutdown.borrow_mut());
-        });
-
-        // Helper to create a ListBoxRow for a connection with status dot and protocol icon
-        let state_for_row = state.clone();
-        let create_row = move |conn: &Connection| -> gtk::ListBoxRow {
-            create_connection_row(conn, state_for_row.clone())
+        let delay = if is_error {
+            Duration::from_secs(7)
+        } else {
+            Duration::from_millis(3500)
         };
+        Task::perform(
+            async move {
+                tokio::time::sleep(delay).await;
+                id
+            },
+            Message::DismissToast,
+        )
+    }
 
-        // Populate initial connection rows
+    fn trigger_probes(&mut self) {
+        if self.connections.is_empty() {
+            return;
+        }
+        let targets: Vec<(String, String, u16)> = self
+            .connections
+            .iter()
+            .filter(|c| !c.host.trim().is_empty())
+            .map(|c| {
+                self.host_statuses.insert(c.id.clone(), HostStatus::Probing);
+                (c.id.clone(), c.host.clone(), c.resolve_port())
+            })
+            .collect();
+
+        spawn_batch_probe(
+            targets,
+            Duration::from_millis(1200),
+            16,
+            self.probe_tx.clone(),
+        );
+    }
+
+    fn select_connection(&mut self, conn_id: String) -> Task<Message> {
+        let Some(conn) = self.connections.iter().find(|c| c.id == conn_id).cloned() else {
+            return Task::none();
+        };
+        self.selected_id = Some(conn_id.clone());
+
+        let mut editor = ConnectionEditor::new(conn.clone(), String::new());
+        editor.password_loaded = conn.protocol == Protocol::Ssh;
+        self.editor = Some(editor);
+
+        if self.active_sessions.contains_key(&conn_id)
+            || self.pending_tunnels.contains_key(&conn_id)
+            || self.failed_sessions.contains_key(&conn_id)
         {
-            let st = state.borrow();
-            for conn in &st.connections {
-                let row = create_row(conn);
-                list_box.append(&row);
-            }
+            self.right_pane = RightPane::Session(conn_id.clone());
+        } else {
+            self.right_pane = RightPane::Editor;
         }
 
-        // Group Header Func
-        setup_group_headers(&list_box, state.clone());
+        if conn.protocol == Protocol::Ssh {
+            return Task::none();
+        }
 
-        // Sort Func (Group ASC -> Name ASC)
-        setup_sorting(&list_box, state.clone());
+        self.password_gen = self.password_gen.wrapping_add(1);
+        let generation = self.password_gen;
+        let id_for_fetch = conn_id.clone();
+        Task::perform(
+            async move {
+                let res = secrets::get_password(&id_for_fetch)
+                    .await
+                    .map_err(|e| format!("{:#}", e));
+                (id_for_fetch, generation, res)
+            },
+            |(conn_id, generation, result)| Message::PasswordLoaded {
+                conn_id,
+                generation,
+                result,
+            },
+        )
+    }
 
-        // Filter Func
-        setup_filtering(&list_box, &search_entry, state.clone());
+    fn create_new_connection(&mut self) -> Task<Message> {
+        let mut conn = Connection::new_with_protocol(self.config.default_protocol);
+        conn.name = "New Connection".to_string();
+        conn.advanced_settings.vnc_color_level = self.config.default_vnc_color_level;
+        let id = conn.id.clone();
 
-        let show_external_session = {
-            let container = external_session_container.clone();
-            let stack = content_stack.clone();
-            let state_for_show = state.clone();
-            let list_box_for_show = list_box.clone();
-            Rc::new(move |conn_id: &str| {
-                session::show_external_session(
-                    &container,
-                    &stack,
-                    state_for_show.clone(),
-                    &list_box_for_show,
-                    conn_id,
-                );
-            })
+        if let Err(err) = storage::update_connections(&mut self.connections, |list| {
+            list.push(conn.clone());
+        }) {
+            return self.push_toast(format!("Failed to save new connection: {:#}", err), true);
+        }
+
+        tray::update_launch_menu(&self.config, &self.connections);
+        self.selected_id = Some(id);
+        let mut editor = ConnectionEditor::new(conn, String::new());
+        editor.is_dirty = true;
+        self.editor = Some(editor);
+        self.right_pane = RightPane::Editor;
+        Task::none()
+    }
+
+    fn save_current_editor(&mut self) -> Task<Message> {
+        let Some(editor) = self.editor.as_mut() else {
+            return Task::none();
         };
+        if let Err(err) = editor.validate() {
+            editor.validation_error = Some(err.clone());
+            return self.push_toast(err, true);
+        }
 
-        let state_for_launch = state.clone();
-        let toast_overlay_for_launch = toast_overlay.clone();
-        let list_box_for_launch = list_box.clone();
-        let stack_for_launch = content_stack.clone();
-        let container_for_launch = external_session_container.clone();
-        let launch_session = Rc::new(move |conn: Connection, pass: String| {
-            session::launch_session(
-                conn,
-                pass,
-                state_for_launch.clone(),
-                &toast_overlay_for_launch,
-                &list_box_for_launch,
-                &stack_for_launch,
-                &container_for_launch,
-            );
+        let updated = editor.connection.clone();
+        let password = editor.password.clone();
+        let password_loaded = editor.password_loaded;
+        let is_ssh = updated.protocol == Protocol::Ssh;
+
+        if let Err(err) = storage::update_connections(&mut self.connections, |list| {
+            if let Some(existing) = list.iter_mut().find(|c| c.id == updated.id) {
+                *existing = updated.clone();
+            } else {
+                list.push(updated.clone());
+            }
+        }) {
+            return self.push_toast(format!("Failed to save connection: {:#}", err), true);
+        }
+
+        editor.is_dirty = false;
+        tray::update_launch_menu(&self.config, &self.connections);
+
+        let toast_task = self.push_toast(format!("Saved '{}'", updated.name), false);
+
+        if is_ssh || !password_loaded {
+            return toast_task;
+        }
+
+        let id = updated.id.clone();
+        let secret_task = Task::perform(
+            async move {
+                if password.is_empty() {
+                    secrets::delete_password(&id).await
+                } else {
+                    secrets::set_password(&id, &password).await
+                }
+            },
+            |res| {
+                if let Err(err) = res {
+                    eprintln!("Keyring save error: {:#}", err);
+                }
+                Message::DismissToast(0)
+            },
+        );
+        Task::batch([toast_task, secret_task])
+    }
+
+    fn duplicate_selected(&mut self) -> Task<Message> {
+        let Some(src) = self.editor.as_ref().map(|e| e.connection.clone()) else {
+            return Task::none();
+        };
+        let mut copy = src.clone();
+        copy.id = uuid::Uuid::new_v4().to_string();
+        copy.name = format!("{} (Copy)", src.name);
+        let new_id = copy.id.clone();
+
+        if let Err(err) = storage::update_connections(&mut self.connections, |list| {
+            list.push(copy);
+        }) {
+            return self.push_toast(format!("Failed to duplicate: {:#}", err), true);
+        }
+
+        tray::update_launch_menu(&self.config, &self.connections);
+        let t1 = self.select_connection(new_id);
+        let t2 = self.push_toast("Duplicated connection", false);
+        Task::batch([t1, t2])
+    }
+
+    fn delete_connection(&mut self, conn_id: String) -> Task<Message> {
+        if let Some(session) = self.active_sessions.remove(&conn_id) {
+            session.disconnect();
+        }
+        self.failed_sessions.remove(&conn_id);
+        if let Some(pending) = self.pending_tunnels.remove(&conn_id) {
+            pending.cancel();
+        }
+
+        let removed_name = self
+            .connections
+            .iter()
+            .find(|c| c.id == conn_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+
+        if let Err(err) = storage::update_connections(&mut self.connections, |list| {
+            list.retain(|c| c.id != conn_id);
+        }) {
+            return self.push_toast(format!("Failed to delete: {:#}", err), true);
+        }
+
+        let _ = storage::update_config(&mut self.config, |cfg| {
+            cfg.recent_connection_ids.retain(|id| id != &conn_id);
+            if cfg.last_connected_id.as_deref() == Some(conn_id.as_str()) {
+                cfg.last_connected_id = None;
+            }
         });
+        tray::update_launch_menu(&self.config, &self.connections);
 
-        // Background Batch Reachability Prober
-        let trigger_batch_probe = {
-            let state_for_probe = state.clone();
-            let list_box_for_probe = list_box.clone();
-            // Results from a superseded batch must not overwrite newer ones.
-            let probe_generation = Rc::new(Cell::new(0u64));
-            Rc::new(move || {
-                let generation = probe_generation.get().wrapping_add(1);
-                probe_generation.set(generation);
-                let targets: Vec<(String, String, u16)> = {
-                    let st = state_for_probe.borrow();
-                    st.connections
-                        .iter()
-                        .map(|c| {
-                            let (host, port) = c.probe_target();
-                            (c.id.clone(), host, port)
-                        })
-                        .collect()
+        if self.selected_id.as_deref() == Some(conn_id.as_str()) {
+            self.selected_id = None;
+            self.editor = None;
+            self.right_pane = RightPane::Welcome;
+        }
+
+        let id_for_secret = conn_id.clone();
+        let secret_task = Task::perform(
+            async move {
+                let _ = secrets::delete_password(&id_for_secret).await;
+            },
+            |_| Message::DismissToast(0),
+        );
+        let toast_task = self.push_toast(format!("Deleted '{}'", removed_name), false);
+        Task::batch([secret_task, toast_task])
+    }
+
+    fn toggle_pin(&mut self, conn_id: String) -> Task<Message> {
+        let mut new_state = false;
+        if let Err(err) = storage::update_connections(&mut self.connections, |list| {
+            if let Some(c) = list.iter_mut().find(|c| c.id == conn_id) {
+                c.pinned = !c.pinned;
+                new_state = c.pinned;
+            }
+        }) {
+            return self.push_toast(format!("Failed to update pin: {:#}", err), true);
+        }
+        if let Some(ed) = self.editor.as_mut() {
+            if ed.connection.id == conn_id {
+                ed.connection.pinned = new_state;
+            }
+        }
+        tray::update_launch_menu(&self.config, &self.connections);
+        self.push_toast(
+            if new_state {
+                "Pinned connection"
+            } else {
+                "Unpinned connection"
+            },
+            false,
+        )
+    }
+
+    fn begin_launch_saved(&mut self, conn: Connection) -> Task<Message> {
+        if conn.protocol == Protocol::Ssh {
+            return self.launch_connection(conn, String::new());
+        }
+        // If this connection is currently open in the editor with a loaded password, use it directly.
+        if let Some(ed) = &self.editor {
+            if ed.connection.id == conn.id && ed.password_loaded {
+                return self.launch_connection(conn, ed.password.clone());
+            }
+        }
+        let id = conn.id.clone();
+        Task::perform(
+            async move {
+                let res = secrets::get_password(&id)
+                    .await
+                    .map_err(|e| format!("{:#}", e));
+                (conn, res)
+            },
+            |(conn, result)| Message::LaunchPasswordLoaded { conn, result },
+        )
+    }
+
+    fn record_failed_session(
+        &mut self,
+        conn_id: String,
+        conn_name: String,
+        reason: String,
+        log_text: String,
+    ) -> Task<Message> {
+        let failed = FailedSession::new(conn_id.clone(), conn_name, reason, log_text);
+        let summary = failed.summary_line();
+        self.failed_sessions.insert(conn_id.clone(), failed);
+        self.right_pane = RightPane::Session(conn_id);
+        self.push_toast(format!("Connection failed: {}", summary), true)
+    }
+
+    fn launch_connection(&mut self, conn: Connection, pass: String) -> Task<Message> {
+        if matches!(conn.protocol, Protocol::Rdp | Protocol::Xrdp) && pass.is_empty() {
+            let is_saved = self.connections.iter().any(|c| c.id == conn.id);
+            let prompt = CredentialsPrompt::new(conn, is_saved);
+            let focus_id = prompt.initial_focus_id();
+            self.modal = Some(ActiveModal::Credentials(Box::new(prompt)));
+            return operation::focus(focus_id);
+        }
+        self.launch_connection_now(conn, pass)
+    }
+
+    fn launch_connection_now(&mut self, conn: Connection, pass: String) -> Task<Message> {
+        self.failed_sessions.remove(&conn.id);
+        if self.active_sessions.contains_key(&conn.id) {
+            self.right_pane = RightPane::Session(conn.id.clone());
+            return self.push_toast(
+                format!("Session for '{}' is already active", conn.name),
+                false,
+            );
+        }
+        if self.pending_tunnels.contains_key(&conn.id) {
+            self.right_pane = RightPane::Session(conn.id.clone());
+            return self.push_toast(
+                format!("The SSH tunnel for '{}' is still opening", conn.name),
+                false,
+            );
+        }
+
+        if conn.uses_ssh_tunnel() {
+            let tunnel_host = conn.advanced_settings.ssh_tunnel_host.trim().to_string();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            self.pending_tunnels.insert(
+                conn.id.clone(),
+                PendingTunnel {
+                    conn_name: conn.name.clone(),
+                    tunnel_host: tunnel_host.clone(),
+                    cancelled: cancelled.clone(),
+                },
+            );
+            self.right_pane = RightPane::Session(conn.id.clone());
+            let toast = self.push_toast(
+                format!("Opening SSH tunnel through {}…", tunnel_host),
+                false,
+            );
+            let tunnel_conn = conn.clone();
+            let tunnel_task = Task::perform(
+                async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        launcher::open_ssh_tunnel_cancellable(&tunnel_conn, &cancelled)
+                    })
+                    .await
+                    .map_err(|_| "SSH tunnel worker stopped unexpectedly".to_string())
+                    .and_then(|r| r)
+                    .map(|t| TunnelBox(Arc::new(Mutex::new(Some(t)))));
+                    (conn, pass, res)
+                },
+                |(conn, pass, result)| Message::TunnelOpened { conn, pass, result },
+            );
+            return Task::batch([toast, tunnel_task]);
+        }
+
+        match session::launch_viewer(&conn, &pass) {
+            Ok(child) => self.attach_started_session(child, None, conn),
+            Err(err) => self.record_failed_session(conn.id, conn.name, err.clone(), err),
+        }
+    }
+
+    fn attach_started_session(
+        &mut self,
+        child: std::process::Child,
+        tunnel: Option<SshTunnel>,
+        conn: Connection,
+    ) -> Task<Message> {
+        let token = self.next_session_token;
+        self.next_session_token = self.next_session_token.wrapping_add(1);
+        let active = session::start_tracking(child, tunnel, &conn, token, self.session_tx.clone());
+        let id = conn.id.clone();
+        self.active_sessions.insert(id.clone(), active);
+        self.right_pane = RightPane::Session(id.clone());
+
+        if self.connections.iter().any(|c| c.id == id) {
+            if let Err(err) = storage::update_config(&mut self.config, |cfg| {
+                cfg.record_recent(&id);
+            }) {
+                return self.push_toast(format!("Could not save recent history: {:#}", err), true);
+            }
+            tray::update_launch_menu(&self.config, &self.connections);
+        }
+        Task::none()
+    }
+
+    pub fn shutdown_all_sessions(&mut self) {
+        for pending in self.pending_tunnels.values() {
+            pending.cancel();
+        }
+        self.pending_tunnels.clear();
+        for session in self.active_sessions.values() {
+            session.close_tunnel();
+        }
+    }
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::WindowOpened(id) => {
+                self.window_id = Some(id);
+                Task::none()
+            }
+            Message::WindowClosed(id) => {
+                if self.window_id == Some(id) {
+                    self.window_id = None;
+                }
+                if !tray::is_available() {
+                    self.shutdown_all_sessions();
+                    return iced::exit();
+                }
+                Task::none()
+            }
+            Message::WindowCloseRequested(id) => {
+                if tray::is_available() {
+                    if self.window_id == Some(id) {
+                        self.window_id = None;
+                    }
+                    window::close(id)
+                } else {
+                    self.shutdown_all_sessions();
+                    iced::exit()
+                }
+            }
+            Message::DragWindow => {
+                if let Some(id) = self.window_id {
+                    window::drag(id)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::DragResizeWindow(dir) => {
+                if let Some(id) = self.window_id {
+                    window::drag_resize(id, dir)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::MinimizeWindow => {
+                if let Some(id) = self.window_id {
+                    window::minimize(id, true)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::ToggleMaximizeWindow => {
+                if let Some(id) = self.window_id {
+                    window::toggle_maximize(id)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::CloseWindowButton => {
+                if let Some(id) = self.window_id {
+                    self.update(Message::WindowCloseRequested(id))
+                } else {
+                    self.shutdown_all_sessions();
+                    iced::exit()
+                }
+            }
+            Message::SystemThemeChanged(mode) => {
+                self.system_dark = matches!(mode, iced::theme::Mode::Dark);
+                Task::none()
+            }
+            Message::DismissCorruptBanner => {
+                self.corrupt_banner = None;
+                Task::none()
+            }
+            Message::DismissToast(id) => {
+                if id != 0 {
+                    self.toasts.retain(|t| t.id != id);
+                }
+                Task::none()
+            }
+            Message::RefreshProbes => {
+                self.trigger_probes();
+                self.push_toast("Refreshing host reachability…", false)
+            }
+            Message::ProbeUpdate(id, status) => {
+                self.host_statuses.insert(id, status);
+                Task::none()
+            }
+            Message::WolPollFinished {
+                conn_id,
+                conn_name,
+                status,
+            } => {
+                let online_msg = if let HostStatus::Online { latency_ms } = &status {
+                    Some(format!("{} is now online ({} ms)", conn_name, latency_ms))
+                } else {
+                    None
                 };
-
-                if targets.is_empty() {
-                    return;
+                self.host_statuses.insert(conn_id, status);
+                if let Some(msg) = online_msg {
+                    self.push_toast(msg, false)
+                } else {
+                    Task::none()
                 }
-
-                // Set all to probing status
-                for (id, _, _) in &targets {
-                    state_for_probe
-                        .borrow_mut()
-                        .host_statuses
-                        .insert(id.clone(), HostStatus::Probing);
-                    set_row_status_dot(&list_box_for_probe, id, &HostStatus::Probing);
+            }
+            Message::PasswordLoaded {
+                conn_id,
+                generation,
+                result,
+            } => {
+                if generation != self.password_gen {
+                    return Task::none();
                 }
-
-                let state_inner = state_for_probe.clone();
-                let list_box_inner = list_box_for_probe.clone();
-                let probe_generation = probe_generation.clone();
-
-                let (tx, rx) = async_channel::unbounded::<(String, HostStatus)>();
-                prober::spawn_batch_probe(targets, Duration::from_millis(2000), 8, tx);
-
-                glib::MainContext::default().spawn_local(async move {
-                    while let Ok((id, status)) = rx.recv().await {
-                        if probe_generation.get() != generation {
-                            break;
-                        }
-                        state_inner
-                            .borrow_mut()
-                            .host_statuses
-                            .insert(id.clone(), status.clone());
-                        set_row_status_dot(&list_box_inner, &id, &status);
-                    }
-                });
-            })
-        };
-
-        // Trigger batch probe on startup
-        trigger_batch_probe();
-
-        // Refresh button action
-        let trigger_probe_btn = trigger_batch_probe.clone();
-        refresh_btn.connect_clicked(move |_| {
-            trigger_probe_btn();
-        });
-
-        // Add Connection Action
-        let create_row_for_add = create_row.clone();
-        let add_conn_action = {
-            let state = state.clone();
-            let list_box = list_box.clone();
-            let window_title = window_title.clone();
-            let create_row_inner = create_row_for_add.clone();
-            let toast = toast_overlay.clone();
-            Rc::new(move || {
-                let default_protocol = state.borrow().config.borrow().default_protocol;
-                let mut new_conn = Connection::new_with_protocol(default_protocol);
-                new_conn.advanced_settings.vnc_color_level =
-                    state.borrow().config.borrow().default_vnc_color_level;
-                if commit_connections(&state, &toast, |connections| {
-                    connections.push(new_conn.clone())
-                })
-                .is_none()
-                {
-                    return;
-                }
-
-                let row = create_row_inner(&new_conn);
-                list_box.append(&row);
-                list_box.invalidate_filter();
-                list_box.invalidate_sort();
-                list_box.invalidate_headers();
-
-                list_box.select_row(Some(&row));
-                window_title
-                    .set_subtitle(&format!("{} connections", state.borrow().connections.len()));
-            })
-        };
-
-        let add_action_1 = add_conn_action.clone();
-        add_btn.connect_clicked(move |_| add_action_1());
-
-        let add_action_2 = add_conn_action.clone();
-        status_add_btn.connect_clicked(move |_| add_action_2());
-
-        // Quick Connect Action
-        let window_for_qc = window.clone();
-        let state_for_qc = state.clone();
-        let list_box_for_qc = list_box.clone();
-        let window_title_for_qc = window_title.clone();
-        let launch_session_for_qc = launch_session.clone();
-        let create_row_for_qc = create_row.clone();
-        let toast_for_qc = toast_overlay.clone();
-
-        let open_quick_connect = Rc::new(move || {
-            let default_proto = state_for_qc.borrow().config.borrow().default_protocol;
-            let launch_connect = launch_session_for_qc.clone();
-            let state_save = state_for_qc.clone();
-            let list_box_save = list_box_for_qc.clone();
-            let window_title_save = window_title_for_qc.clone();
-            let launch_save = launch_session_for_qc.clone();
-            let create_row_save = create_row_for_qc.clone();
-            let toast_save = toast_for_qc.clone();
-
-            QuickConnectDialog::show(
-                &window_for_qc,
-                default_proto,
-                move |conn, pass| {
-                    launch_connect(conn, pass.unwrap_or_default());
-                },
-                move |conn, pass| {
-                    let pass_str = pass.unwrap_or_default();
-                    if commit_connections(&state_save, &toast_save, |connections| {
-                        connections.push(conn.clone())
-                    })
-                    .is_none()
-                    {
-                        return false;
-                    }
-                    let row = create_row_save(&conn);
-                    list_box_save.append(&row);
-                    list_box_save.invalidate_filter();
-                    list_box_save.invalidate_sort();
-                    list_box_save.invalidate_headers();
-                    window_title_save.set_subtitle(&format!(
-                        "{} connections",
-                        state_save.borrow().connections.len()
-                    ));
-                    let selection_before = list_box_save.selected_row();
-                    let state_save = state_save.clone();
-                    let list_box_save = list_box_save.clone();
-                    let toast_save = toast_save.clone();
-                    let launch_save = launch_save.clone();
-                    glib::MainContext::default().spawn_local(async move {
-                        if !pass_str.is_empty() {
-                            save_password(&conn.id, &pass_str, &toast_save).await;
-                        }
-                        if !state_save
-                            .borrow()
-                            .connections
-                            .iter()
-                            .any(|c| c.id == conn.id)
-                        {
-                            return;
-                        }
-                        if row.parent().is_some()
-                            && list_box_save.selected_row() == selection_before
-                        {
-                            list_box_save.select_row(Some(&row));
-                        }
-                        launch_save(conn, pass_str);
-                    });
-                    true
-                },
-            );
-        });
-
-        let open_qc_btn = open_quick_connect.clone();
-        quick_btn.connect_clicked(move |_| {
-            open_qc_btn();
-        });
-
-        // Import Action
-        let window_for_import = window.clone();
-        let state_for_import = state.clone();
-        let list_box_for_import = list_box.clone();
-        let window_title_for_import = window_title.clone();
-        let toast_overlay_import = toast_overlay.clone();
-        let create_row_import = create_row.clone();
-        let trigger_probe_import = trigger_batch_probe.clone();
-
-        let open_import_dialog = Rc::new(move || {
-            let state_inner = state_for_import.clone();
-            let list_box_inner = list_box_for_import.clone();
-            let window_title_inner = window_title_for_import.clone();
-            let toast_inner = toast_overlay_import.clone();
-            let create_row_inner = create_row_import.clone();
-            let trigger_probe_inner = trigger_probe_import.clone();
-
-            ImportDialog::show(
-                &window_for_import,
-                move |imported_conns: Vec<Connection>, strategy: ImportConflictStrategy| {
-                    if imported_conns.is_empty() {
-                        return Err("Select at least one connection to import.".into());
-                    }
-
-                    let mut proposed = state_inner.borrow().connections.clone();
-                    let ((added, updated, skipped), ambiguous) =
-                        merge_imported_connections_with_conflicts(
-                            &mut proposed,
-                            imported_conns,
-                            strategy,
-                        );
-                    if let Some(name) = ambiguous.first() {
-                        return Err(format!(
-                            "Several saved profiles match ‘{}’. Deselect that import or choose Skip Duplicates or Keep Both.",
-                            name
-                        ));
-                    }
-                    let remaining_ids: HashSet<&str> =
-                        proposed.iter().map(|c| c.id.as_str()).collect();
-                    let orphaned_ids: Vec<String> = state_inner
-                        .borrow()
-                        .connections
-                        .iter()
-                        .filter(|c| !remaining_ids.contains(c.id.as_str()))
-                        .map(|c| c.id.clone())
-                        .collect();
-                    if commit_connections(&state_inner, &toast_inner, |connections| {
-                        *connections = proposed
-                    })
-                    .is_none()
-                    {
-                        return Err(
-                            "Connections were not saved. Your selection is still available.".into(),
-                        );
-                    }
-
-                    // Overwrites that changed endpoint got new IDs; drop the old passwords.
-                    for id in orphaned_ids {
-                        let toast = toast_inner.clone();
-                        glib::MainContext::default().spawn_local(async move {
-                            if let Err(error) = secrets::delete_password(&id).await {
-                                toast.add_toast(adw::Toast::new(&format!(
-                                    "An overwritten connection's old password could not be removed: {:#}",
-                                    error
-                                )));
+                if let Some(ed) = self.editor.as_mut() {
+                    if ed.connection.id == conn_id {
+                        match result {
+                            Ok(opt) => {
+                                ed.password = opt.unwrap_or_default();
+                                ed.password_loaded = true;
                             }
+                            Err(err) => {
+                                ed.password_loaded = true;
+                                return self
+                                    .push_toast(format!("Keyring read failed: {}", err), true);
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::LaunchPasswordLoaded { conn, result } => {
+                let pass = match result {
+                    Ok(opt) => opt.unwrap_or_default(),
+                    Err(err) => {
+                        return self.push_toast(format!("Keyring read failed: {}", err), true);
+                    }
+                };
+                self.launch_connection(conn, pass)
+            }
+            Message::TunnelOpened { conn, pass, result } => {
+                let Some(pending) = self.pending_tunnels.remove(&conn.id) else {
+                    return Task::none();
+                };
+                if pending.cancelled.load(Ordering::Acquire) {
+                    return self.push_toast("SSH tunnel cancelled", false);
+                }
+                let tunnel_opt = match result {
+                    Ok(boxed) => boxed.0.lock().unwrap().take(),
+                    Err(err) => {
+                        return self.record_failed_session(
+                            conn.id,
+                            conn.name,
+                            format!("SSH tunnel failed: {}", err),
+                            err,
+                        );
+                    }
+                };
+                let Some(tunnel) = tunnel_opt else {
+                    return Task::none();
+                };
+                match session::launch_viewer_via_tunnel(&conn, &pass, &tunnel) {
+                    Ok(child) => self.attach_started_session(child, Some(tunnel), conn),
+                    Err(err) => {
+                        drop(tunnel);
+                        self.record_failed_session(conn.id, conn.name, err.clone(), err)
+                    }
+                }
+            }
+            Message::SessionEvent(bus) => match bus.event {
+                ExternalSessionEvent::Log(line) => {
+                    if let Some(sess) = self.active_sessions.get_mut(&bus.conn_id) {
+                        if sess.token == bus.token {
+                            sess.append_log(&line);
+                        }
+                    } else if let Some(failed) = self.failed_sessions.get_mut(&bus.conn_id) {
+                        failed.log_text.push_str(&line);
+                    }
+                    Task::none()
+                }
+                ExternalSessionEvent::Exit {
+                    success,
+                    exit_code,
+                    handed_off,
+                } => {
+                    let is_current = self
+                        .active_sessions
+                        .get(&bus.conn_id)
+                        .is_some_and(|s| s.token == bus.token);
+                    if !is_current {
+                        return Task::none();
+                    }
+                    let Some(finished) = self.active_sessions.remove(&bus.conn_id) else {
+                        return Task::none();
+                    };
+                    if !success {
+                        let reason = match exit_code {
+                            Some(code) => format!("Remote client exited with status code {}", code),
+                            None => "Remote client terminated unexpectedly".to_string(),
+                        };
+                        return self.record_failed_session(
+                            finished.conn_id,
+                            finished.conn_name,
+                            reason,
+                            finished.log_text,
+                        );
+                    }
+                    if self.right_pane == RightPane::Session(bus.conn_id.clone()) {
+                        self.right_pane = if self.editor.is_some() {
+                            RightPane::Editor
+                        } else {
+                            RightPane::Welcome
+                        };
+                    }
+                    if handed_off {
+                        self.push_toast(
+                            "SSH opened in an existing terminal window; VER cannot track or disconnect it",
+                            false,
+                        )
+                    } else {
+                        Task::none()
+                    }
+                }
+            },
+            Message::Sidebar(msg) => match msg {
+                SidebarMessage::SearchChanged(q) => {
+                    self.search_query = q;
+                    Task::none()
+                }
+                SidebarMessage::ClearSearch => {
+                    self.search_query.clear();
+                    Task::none()
+                }
+                SidebarMessage::Select(id) => self.select_connection(id),
+                SidebarMessage::Connect(id) => {
+                    if let Some(conn) = self.connections.iter().find(|c| c.id == id).cloned() {
+                        self.begin_launch_saved(conn)
+                    } else {
+                        Task::none()
+                    }
+                }
+                SidebarMessage::TogglePin(id) => self.toggle_pin(id),
+                SidebarMessage::NewConnection => self.create_new_connection(),
+            },
+            Message::Editor(msg) => match msg {
+                EditorMessage::Save => self.save_current_editor(),
+                EditorMessage::Connect => {
+                    let Some(ed) = self.editor.as_mut() else {
+                        return Task::none();
+                    };
+                    if let Err(err) = ed.validate() {
+                        ed.validation_error = Some(err.clone());
+                        return self.push_toast(err, true);
+                    }
+                    let conn = ed.connection.clone();
+                    let pass = ed.password.clone();
+                    self.launch_connection(conn, pass)
+                }
+                EditorMessage::ViewSession => {
+                    if let Some(id) = self.selected_id.clone() {
+                        self.right_pane = RightPane::Session(id);
+                    }
+                    Task::none()
+                }
+                EditorMessage::Duplicate => self.duplicate_selected(),
+                EditorMessage::DeleteRequested => {
+                    if let Some(ed) = &self.editor {
+                        self.modal = Some(ActiveModal::ConfirmDelete {
+                            conn_id: ed.connection.id.clone(),
+                            conn_name: ed.connection.name.clone(),
                         });
                     }
-
-                    // Rebuild sidebar rows
-                    while let Some(child) = list_box_inner.first_child() {
-                        list_box_inner.remove(&child);
-                    }
-                    for conn in &state_inner.borrow().connections {
-                        let row = create_row_inner(conn);
-                        list_box_inner.append(&row);
-                    }
-                    list_box_inner.invalidate_filter();
-                    list_box_inner.invalidate_sort();
-                    list_box_inner.invalidate_headers();
-
-                    window_title_inner.set_subtitle(&format!(
-                        "{} connections",
-                        state_inner.borrow().connections.len()
-                    ));
-
-                    toast_inner.add_toast(adw::Toast::new(&format!(
-                        "Import finished: {} added, {} updated, {} skipped",
-                        added, updated, skipped
-                    )));
-
-                    trigger_probe_inner();
-                    Ok(())
-                },
-            );
-        });
-
-        // Export Action
-        let window_for_export = window.clone();
-        let state_for_export = state.clone();
-        let open_export_dialog = Rc::new(move || {
-            let st = state_for_export.borrow();
-            let selected_conn = st
-                .selected_id
-                .as_ref()
-                .and_then(|id| st.connections.iter().find(|c| &c.id == id));
-            ExportDialog::show(&window_for_export, &st.connections, selected_conn);
-        });
-
-        // Shortcuts Dialog Action
-        let window_for_shortcuts = window.clone();
-        let open_shortcuts = Rc::new(move || {
-            ShortcutsDialog::show(&window_for_shortcuts);
-        });
-
-        // Preferences Button Action
-        let window_for_prefs = window.clone();
-        let state_for_prefs = state.clone();
-        let open_prefs = Rc::new(move || {
-            let config = state_for_prefs.borrow().config.clone();
-            let prefs_dialog = PreferencesWindow::build_window(Some(&window_for_prefs), config);
-            prefs_dialog.present();
-        });
-
-        let open_prefs_btn = open_prefs.clone();
-        prefs_btn.connect_clicked(move |_| open_prefs_btn());
-
-        // Discovery Button Action
-        let window_for_disc = window.clone();
-        let state_for_disc = state.clone();
-        let list_box_for_disc = list_box.clone();
-        let window_title_for_disc = window_title.clone();
-        let create_row_disc = create_row.clone();
-        let trigger_probe_disc = trigger_batch_probe.clone();
-        let toast_disc = toast_overlay.clone();
-
-        let open_discovery = Rc::new(move || {
-            let state_inner = state_for_disc.clone();
-            let list_box_inner = list_box_for_disc.clone();
-            let window_title_inner = window_title_for_disc.clone();
-            let create_row_inner = create_row_disc.clone();
-            let trigger_probe_inner = trigger_probe_disc.clone();
-            let toast = toast_disc.clone();
-
-            let state_for_check = state_inner.clone();
-            let is_already_added = move |service: &DiscoveredService| -> bool {
-                DiscoveryDialog::is_service_in_connections(
-                    service,
-                    &state_for_check.borrow().connections,
-                )
-            };
-
-            let disc_window = DiscoveryDialog::build_window(
-                Some(&window_for_disc),
-                is_already_added,
-                move |new_conn: Connection| {
-                    if commit_connections(&state_inner, &toast, |connections| {
-                        connections.push(new_conn.clone())
-                    })
-                    .is_none()
-                    {
-                        return false;
-                    }
-
-                    let row = create_row_inner(&new_conn);
-                    list_box_inner.append(&row);
-                    list_box_inner.invalidate_filter();
-                    list_box_inner.invalidate_sort();
-                    list_box_inner.invalidate_headers();
-
-                    list_box_inner.select_row(Some(&row));
-                    window_title_inner.set_subtitle(&format!(
-                        "{} connections",
-                        state_inner.borrow().connections.len()
-                    ));
-                    trigger_probe_inner();
-                    true
-                },
-            );
-            disc_window.present();
-        });
-
-        let open_disc_btn = open_discovery.clone();
-        discovery_btn.connect_clicked(move |_| open_disc_btn());
-
-        // Register GIO Actions for Menu Items
-        let qc_action = gio::SimpleAction::new("quick_connect", None);
-        let qc_trigger = open_quick_connect.clone();
-        qc_action.connect_activate(move |_, _| qc_trigger());
-        app.add_action(&qc_action);
-
-        let import_action = gio::SimpleAction::new("import", None);
-        let import_trigger = open_import_dialog.clone();
-        import_action.connect_activate(move |_, _| import_trigger());
-        app.add_action(&import_action);
-
-        let export_action = gio::SimpleAction::new("export", None);
-        let export_trigger = open_export_dialog.clone();
-        export_action.connect_activate(move |_, _| export_trigger());
-        app.add_action(&export_action);
-
-        let refresh_action = gio::SimpleAction::new("refresh", None);
-        let refresh_trigger = trigger_batch_probe.clone();
-        refresh_action.connect_activate(move |_, _| refresh_trigger());
-        app.add_action(&refresh_action);
-
-        let shortcuts_action = gio::SimpleAction::new("shortcuts", None);
-        let shortcuts_trigger = open_shortcuts.clone();
-        shortcuts_action.connect_activate(move |_, _| shortcuts_trigger());
-        app.add_action(&shortcuts_action);
-
-        let prefs_action = gio::SimpleAction::new("preferences", None);
-        let prefs_trigger = open_prefs.clone();
-        prefs_action.connect_activate(move |_, _| prefs_trigger());
-        app.add_action(&prefs_action);
-
-        let window_for_about = window.clone();
-        let about_action = gio::SimpleAction::new("about", None);
-        about_action.connect_activate(move |_, _| {
-            let about = adw::AboutWindow::builder()
-                .application_name("VER - Very Easy Remote Manager")
-                .developer_name("dawiisss")
-                .version(env!("CARGO_PKG_VERSION"))
-                .comments("GTK4 / Libadwaita Remote Connection Manager in Rust")
-                .website("https://github.com/dawiisss/ver")
-                .issue_url("https://github.com/dawiisss/ver/issues")
-                .support_url("https://github.com/dawiisss/ver/discussions")
-                .license_type(gtk::License::MitX11)
-                .transient_for(&window_for_about)
-                .modal(true)
-                .build();
-            about.present();
-        });
-        app.add_action(&about_action);
-
-        let app_clone_quit = app.clone();
-        let quit_action = gio::SimpleAction::new("quit", None);
-        quit_action.connect_activate(move |_, _| {
-            app_clone_quit.quit();
-        });
-        app.add_action(&quit_action);
-
-        // Row Selection Callback & Editor View construction
-        let state_for_select = state.clone();
-        let content_stack_for_select = content_stack.clone();
-        let editor_container_for_select = editor_container.clone();
-        let list_box_for_select = list_box.clone();
-        let launch_session_for_select = launch_session.clone();
-        let show_session_for_select = show_external_session.clone();
-        let create_row_for_select = create_row.clone();
-        let toast_overlay_for_select = toast_overlay.clone();
-        let window_title_for_select = window_title.clone();
-
-        let selection_request = Rc::new(Cell::new(0u64));
-        list_box.connect_row_selected(move |_, row_opt| {
-            let request = selection_request.get().wrapping_add(1);
-            selection_request.set(request);
-            let selection_request = selection_request.clone();
-            while let Some(child) = editor_container_for_select.first_child() {
-                editor_container_for_select.remove(&child);
-            }
-
-            state_for_select.borrow_mut().selected_id = row_opt.map(|row| row.widget_name().to_string());
-            let row_opt = row_opt.cloned();
-            let state_for_select = state_for_select.clone();
-            let editor_container_for_select = editor_container_for_select.clone();
-            let content_stack_for_select = content_stack_for_select.clone();
-            let list_box_for_select = list_box_for_select.clone();
-            let launch_session_for_select = launch_session_for_select.clone();
-            let show_session_for_select = show_session_for_select.clone();
-            let create_row_for_select = create_row_for_select.clone();
-            let toast_overlay_for_select = toast_overlay_for_select.clone();
-            let window_title_for_select = window_title_for_select.clone();
-            content_stack_for_select.set_visible_child_name(if row_opt.is_some() { "loading" } else { "welcome" });
-            glib::MainContext::default().spawn_local(async move {
-                if selection_request.get() != request {
-                    return;
+                    Task::none()
                 }
-                if let Some(row) = row_opt {
-                    let conn_id = row.widget_name().to_string();
-
-                    let conn_opt = state_for_select
-                        .borrow()
-                        .connections
-                        .iter()
-                        .find(|c| c.id == conn_id)
-                        .cloned();
-                    if let Some(conn) = conn_opt {
-                        let result = if conn.protocol == Protocol::Ssh {
-                            Ok(None)
-                        } else {
-                            secrets::get_password(&conn.id).await
-                        };
-                        // A slow keyring response must never replace a newer selection's editor.
-                        if selection_request.get() != request
-                            || list_box_for_select.selected_row().as_ref() != Some(&row)
-                        {
-                            return;
-                        }
-                        let is_session_active = state_for_select
-                            .borrow()
-                            .active_sessions
-                            .get(&conn_id)
-                            .map(|s| s.is_running.load(Ordering::SeqCst))
-                            .unwrap_or(false);
-
-                        let original_password = match result {
-                            Ok(password) => Some(password.unwrap_or_default()),
-                            Err(error) => {
-                                toast_overlay_for_select.add_toast(adw::Toast::new(&format!("Could not load password; it will be left unchanged unless you enter a replacement: {:#}", error)));
-                                None
-                            }
-                        };
-                        let password = original_password.clone().unwrap_or_default();
-                        let saved_password = Rc::new(RefCell::new(original_password));
-
-                        // Wire Callbacks for ConnectionEditor
-                        let state_on_save = state_for_select.clone();
-                        let list_box_on_save = list_box_for_select.clone();
-                        let toast_on_save = toast_overlay_for_select.clone();
-                        let row_on_save = row.clone();
-                        let on_save = move |mut updated_conn: Connection, updated_pass: String| {
-                            // The pin may have been toggled since this editor was opened.
-                            if let Some(current) = state_on_save.borrow().connections.iter().find(|c| c.id == updated_conn.id) {
-                                updated_conn.pinned = current.pinned;
-                            }
-                            if commit_connections(&state_on_save, &toast_on_save, |connections| {
-                                if let Some(c) = connections.iter_mut().find(|c| c.id == updated_conn.id) {
-                                    *c = updated_conn.clone();
-                                }
-                            })
-                            .is_none()
-                            {
-                                return;
-                            }
-
-                            let password_changed = saved_password
-                                .borrow()
-                                .as_ref()
-                                .map(|old| old != &updated_pass)
-                                .unwrap_or(!updated_pass.is_empty());
-                            if password_changed {
-                                let id = updated_conn.id.clone();
-                                let toast = toast_on_save.clone();
-                                let saved = saved_password.clone();
-                                glib::MainContext::default().spawn_local(async move {
-                                    if save_password(&id, &updated_pass, &toast).await {
-                                        *saved.borrow_mut() = Some(updated_pass);
-                                        toast.add_toast(adw::Toast::new("Connection and password saved"));
-                                    }
-                                });
-                            } else {
-                                toast_on_save.add_toast(adw::Toast::new("Connection settings saved"));
-                            }
-
-                            update_connection_row(&row_on_save, &updated_conn);
-
-                            let (host_probe, port_probe) = updated_conn.probe_target();
-                            let id_probe = updated_conn.id.clone();
-                            let state_probe = state_on_save.clone();
-                            let list_box_probe = list_box_on_save.clone();
-                            glib::MainContext::default().spawn_local(async move {
-                                let status = prober::probe_host_async(
-                                    host_probe,
-                                    port_probe,
-                                    Duration::from_millis(1500),
-                                )
-                                .await;
-                                state_probe
-                                    .borrow_mut()
-                                    .host_statuses
-                                    .insert(id_probe.clone(), status.clone());
-                                set_row_status_dot(&list_box_probe, &id_probe, &status);
-                            });
-
-                            list_box_on_save.invalidate_sort();
-                            list_box_on_save.invalidate_headers();
-                        };
-
-                        let launch_session_on_connect = launch_session_for_select.clone();
-                        let on_connect = move |conn: Connection, pass: String| {
-                            launch_session_on_connect(conn, pass);
-                        };
-
-                        let state_on_dup = state_for_select.clone();
-                        let list_box_on_dup = list_box_for_select.clone();
-                        let window_title_on_dup = window_title_for_select.clone();
-                        let toast_on_dup = toast_overlay_for_select.clone();
-                        let create_row_on_dup = create_row_for_select.clone();
-                        let on_duplicate = move |mut dup_conn: Connection, dup_pass: String| {
-                            dup_conn.pinned = false;
-                            if commit_connections(&state_on_dup, &toast_on_dup, |connections| {
-                                connections.push(dup_conn.clone())
-                            })
-                            .is_none()
-                            {
-                                return;
-                            }
-                            let new_row = create_row_on_dup(&dup_conn);
-                            list_box_on_dup.append(&new_row);
-                            list_box_on_dup.invalidate_filter();
-                            list_box_on_dup.invalidate_sort();
-                            list_box_on_dup.invalidate_headers();
-                            window_title_on_dup.set_subtitle(&format!(
-                                "{} connections",
-                                state_on_dup.borrow().connections.len()
-                            ));
-                            let selection_before = list_box_on_dup.selected_row();
-                            let list_box = list_box_on_dup.clone();
-                            let toast = toast_on_dup.clone();
-                            glib::MainContext::default().spawn_local(async move {
-                                if !dup_pass.is_empty() {
-                                    save_password(&dup_conn.id, &dup_pass, &toast).await;
-                                }
-                                if new_row.parent().is_some() && list_box.selected_row() == selection_before {
-                                    list_box.select_row(Some(&new_row));
-                                }
-                                toast.add_toast(adw::Toast::new("Connection duplicated"));
-                            });
-                        };
-
-                        let state_on_del = state_for_select.clone();
-                        let list_box_on_del = list_box_for_select.clone();
-                        let window_title_on_del = window_title_for_select.clone();
-                        let toast_on_del = toast_overlay_for_select.clone();
-                        let row_on_del = row.clone();
-                        let on_delete = move |del_id: String| {
-                            if commit_connections(&state_on_del, &toast_on_del, |connections| {
-                                connections.retain(|c| c.id != del_id)
-                            })
-                            .is_none()
-                            {
-                                return;
-                            }
-                            let toast = toast_on_del.clone();
-                            glib::MainContext::default().spawn_local(async move {
-                                        if let Err(error) = secrets::delete_password(&del_id).await {
-                                            toast.add_toast(adw::Toast::new(&format!("Connection deleted, but its stored password could not be removed: {:#}", error)));
-                                        }
-                                    });
-
-                            list_box_on_del.remove(&row_on_del);
-                            list_box_on_del.unselect_all();
-                            window_title_on_del.set_subtitle(&format!(
-                                "{} connections",
-                                state_on_del.borrow().connections.len()
-                            ));
-                        };
-
-                        // Context-Aware Wake-on-LAN with Automated Polling
-                        let state_on_wake = state_for_select.clone();
-                        let list_box_on_wake = list_box_for_select.clone();
-                        let toast_on_wake = toast_overlay_for_select.clone();
-                        let conn_for_wake = conn.clone();
-
-                        let on_wake =
-                            move |mac: String, target_host: String, target_port: u16, target_name: String| {
-                                let toast_poll = toast_on_wake.clone();
-                                if let Err(error) = network::send_wol(&mac) {
-                                    toast_poll.add_toast(adw::Toast::new(&format!(
-                                        "Wake-on-LAN packet was not sent: {}",
-                                        error
-                                    )));
-                                    return;
-                                }
-                                toast_poll.add_toast(adw::Toast::new("Wake-on-LAN packet sent"));
-                                let target_id = conn_for_wake.id.clone();
-
-                                let state_poll = state_on_wake.clone();
-                                let list_box_poll = list_box_on_wake.clone();
-
-                                // Set probing status immediately
-                                state_poll
-                                    .borrow_mut()
-                                    .host_statuses
-                                    .insert(target_id.clone(), HostStatus::Probing);
-                                set_row_status_dot(&list_box_poll, &target_id, &HostStatus::Probing);
-
-                                // Spawn polling task: probe every 2 seconds for up to 30 seconds
-                                glib::MainContext::default().spawn_local(async move {
-                                    for _ in 0..15 {
-                                        glib::timeout_future(Duration::from_millis(2000)).await;
-                                        let status = prober::probe_host_async(
-                                            target_host.clone(),
-                                            target_port,
-                                            Duration::from_millis(1500),
+                EditorMessage::WakeOnLan => {
+                    let Some(conn) = self.editor.as_ref().map(|e| e.connection.clone()) else {
+                        return Task::none();
+                    };
+                    let mac = conn.mac_address.trim().to_string();
+                    match network::send_wol(&mac) {
+                        Ok(()) => {
+                            let conn_id = conn.id.clone();
+                            let conn_name = conn.name.clone();
+                            let (probe_host, probe_port) = conn.probe_target();
+                            self.host_statuses
+                                .insert(conn_id.clone(), HostStatus::Probing);
+                            let toast = self.push_toast(
+                                format!(
+                                    "Sent Wake-on-LAN to {} — polling {} for 30s…",
+                                    mac, conn_name
+                                ),
+                                false,
+                            );
+                            let poll_task = Task::perform(
+                                async move {
+                                    let deadline =
+                                        tokio::time::Instant::now() + Duration::from_secs(30);
+                                    let mut last = HostStatus::Offline {
+                                        reason: "Did not respond within 30s".to_string(),
+                                    };
+                                    while tokio::time::Instant::now() < deadline {
+                                        tokio::time::sleep(Duration::from_secs(2)).await;
+                                        let status = probe_host_async(
+                                            probe_host.clone(),
+                                            probe_port,
+                                            Duration::from_millis(1200),
                                         )
                                         .await;
-
                                         if status.is_online() {
-                                            state_poll
-                                                .borrow_mut()
-                                                .host_statuses
-                                                .insert(target_id.clone(), status.clone());
-                                            set_row_status_dot(&list_box_poll, &target_id, &status);
-                                            toast_poll.add_toast(adw::Toast::new(&format!(
-                                                "Host '{}' is now online!",
-                                                target_name
-                                            )));
-                                            return;
+                                            last = status;
+                                            break;
                                         }
+                                        last = status;
                                     }
-
-                                    let final_status = HostStatus::Offline {
-                                        reason: "Host did not wake up within 30s".to_string(),
-                                    };
-                                    state_poll
-                                        .borrow_mut()
-                                        .host_statuses
-                                        .insert(target_id.clone(), final_status.clone());
-                                    set_row_status_dot(&list_box_poll, &target_id, &final_status);
-                                });
-                            };
-
-                        let editor_widget = ConnectionEditor::build_widget(
-                            conn,
-                            password,
-                            on_save,
-                            on_connect,
-                            on_duplicate,
-                            on_delete,
-                            on_wake,
-                        );
-
-                        if is_session_active {
-                            let banner = adw::Banner::builder()
-                                .title("An active session is currently running for this connection")
-                                .button_label("View Session")
-                                .revealed(true)
-                                .build();
-                            let show_session_for_banner = show_session_for_select.clone();
-                            let id_for_banner = conn_id.clone();
-                            banner.connect_button_clicked(move |_| {
-                                show_session_for_banner(&id_for_banner);
-                            });
-                            editor_container_for_select.append(&banner);
+                                    (conn_id, conn_name, last)
+                                },
+                                |(conn_id, conn_name, status)| Message::WolPollFinished {
+                                    conn_id,
+                                    conn_name,
+                                    status,
+                                },
+                            );
+                            Task::batch([toast, poll_task])
                         }
-
-                        editor_container_for_select.append(&editor_widget);
-
-                        if is_session_active {
-                            show_session_for_select(&conn_id);
+                        Err(err) => self.push_toast(format!("Wake-on-LAN failed: {}", err), true),
+                    }
+                }
+                EditorMessage::BrowseRdpSharedFolder => Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Select Shared Folder")
+                            .pick_folder()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    |path| Message::BrowseResult {
+                        target: BrowseTarget::RdpSharedFolder,
+                        path,
+                    },
+                ),
+                EditorMessage::BrowseSshIdentityFile => Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Select SSH Identity Key")
+                            .pick_file()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    |path| Message::BrowseResult {
+                        target: BrowseTarget::SshIdentityFile,
+                        path,
+                    },
+                ),
+                EditorMessage::BrowseSshTunnelIdentityFile => Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Select SSH Tunnel Identity Key")
+                            .pick_file()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    |path| Message::BrowseResult {
+                        target: BrowseTarget::SshTunnelIdentityFile,
+                        path,
+                    },
+                ),
+                other => {
+                    if let Some(ed) = self.editor.as_mut() {
+                        ed.apply(other);
+                    }
+                    Task::none()
+                }
+            },
+            Message::BrowseResult { target, path } => {
+                if let (Some(ed), Some(p)) = (self.editor.as_mut(), path) {
+                    let s = p.to_string_lossy().to_string();
+                    match target {
+                        BrowseTarget::RdpSharedFolder => {
+                            ed.apply(EditorMessage::RdpSharedFolderChanged(s));
+                        }
+                        BrowseTarget::SshIdentityFile => {
+                            ed.apply(EditorMessage::SshIdentityFileChanged(s));
+                        }
+                        BrowseTarget::SshTunnelIdentityFile => {
+                            ed.apply(EditorMessage::SshTunnelIdentityFileChanged(s));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::SessionView(msg) => match msg {
+                SessionViewMessage::BackToEditor => {
+                    if let RightPane::Session(ref id) = self.right_pane {
+                        self.failed_sessions.remove(id);
+                    }
+                    self.right_pane = if self.editor.is_some() {
+                        RightPane::Editor
+                    } else {
+                        RightPane::Welcome
+                    };
+                    Task::none()
+                }
+                SessionViewMessage::Disconnect(id) => {
+                    if let Some(sess) = self.active_sessions.remove(&id) {
+                        sess.disconnect();
+                    }
+                    self.right_pane = if self.editor.is_some() {
+                        RightPane::Editor
+                    } else {
+                        RightPane::Welcome
+                    };
+                    self.push_toast("Session disconnected", false)
+                }
+                SessionViewMessage::CancelTunnel(id) => {
+                    if let Some(pending) = self.pending_tunnels.remove(&id) {
+                        pending.cancel();
+                    }
+                    self.right_pane = if self.editor.is_some() {
+                        RightPane::Editor
+                    } else {
+                        RightPane::Welcome
+                    };
+                    self.push_toast("Cancelled SSH tunnel", false)
+                }
+                SessionViewMessage::Retry(id) => {
+                    self.failed_sessions.remove(&id);
+                    if let Some(ed) = &self.editor {
+                        if ed.connection.id == id {
+                            let conn = ed.connection.clone();
+                            let pass = ed.password.clone();
+                            return self.launch_connection(conn, pass);
+                        }
+                    }
+                    if let Some(conn) = self.connections.iter().find(|c| c.id == id).cloned() {
+                        self.begin_launch_saved(conn)
+                    } else {
+                        Task::none()
+                    }
+                }
+                SessionViewMessage::TrustNewCertAndRetry(id) => {
+                    let cert = self
+                        .failed_sessions
+                        .get(&id)
+                        .and_then(|f| f.changed_cert.clone());
+                    let Some(cert) = cert else {
+                        return self
+                            .push_toast("No changed certificate information available", true);
+                    };
+                    if let Err(err) = cert.remove_cached_cert() {
+                        return self.push_toast(err, true);
+                    }
+                    self.failed_sessions.remove(&id);
+                    let toast = self.push_toast(
+                        format!(
+                            "Cleared old certificate for {}; reconnecting…",
+                            cert.host_label
+                        ),
+                        false,
+                    );
+                    let launch = if let Some(ed) = &self.editor {
+                        if ed.connection.id == id {
+                            let conn = ed.connection.clone();
+                            let pass = ed.password.clone();
+                            self.launch_connection(conn, pass)
+                        } else if let Some(conn) =
+                            self.connections.iter().find(|c| c.id == id).cloned()
+                        {
+                            self.begin_launch_saved(conn)
                         } else {
-                            content_stack_for_select.set_visible_child_name("editor");
+                            Task::none()
                         }
-                    }
-                } else {
-                    state_for_select.borrow_mut().selected_id = None;
-                    content_stack_for_select.set_visible_child_name("welcome");
+                    } else if let Some(conn) = self.connections.iter().find(|c| c.id == id).cloned()
+                    {
+                        self.begin_launch_saved(conn)
+                    } else {
+                        Task::none()
+                    };
+                    Task::batch([toast, launch])
                 }
-            });
-        });
-
-        // Global Keyboard Event Controller (Accelerators)
-        let key_controller = gtk::EventControllerKey::new();
-        let add_conn_key = add_conn_action.clone();
-        let quick_connect_key = open_quick_connect.clone();
-        let import_key = open_import_dialog.clone();
-        let export_key = open_export_dialog.clone();
-        let shortcuts_key = open_shortcuts.clone();
-        let prefs_key = open_prefs.clone();
-        let disc_key = open_discovery.clone();
-        let probe_key = trigger_batch_probe.clone();
-        let search_toggle_key = search_toggle.clone();
-        let search_entry_key = search_entry.clone();
-        let state_key = state.clone();
-        let list_box_key = list_box.clone();
-        let launch_session_key = launch_session.clone();
-        let app_key = app.clone();
-        let toast_overlay_key = toast_overlay.clone();
-        let window_title_key = window_title.clone();
-        let window_key = window.clone();
-
-        key_controller.connect_key_pressed(move |_, keyval, _keycode, state_flags| {
-            let ctrl = state_flags.contains(gdk::ModifierType::CONTROL_MASK);
-
-            if ctrl {
-                match keyval {
-                    gdk::Key::k | gdk::Key::K => {
-                        quick_connect_key();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::n | gdk::Key::N => {
-                        add_conn_key();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::f | gdk::Key::F => {
-                        let active = !search_toggle_key.is_active();
-                        search_toggle_key.set_active(active);
-                        if active {
-                            search_entry_key.grab_focus();
-                        }
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::i | gdk::Key::I => {
-                        import_key();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::e | gdk::Key::E => {
-                        export_key();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::d | gdk::Key::D => {
-                        disc_key();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::comma => {
-                        prefs_key();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::question | gdk::Key::slash => {
-                        shortcuts_key();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::r | gdk::Key::R => {
-                        probe_key();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::p | gdk::Key::P => {
-                        if let Some(sel_row) = list_box_key.selected_row() {
-                            let id = sel_row.widget_name().to_string();
-                            ActionGroupExt::activate_action(&window_key, "toggle-pin", Some(&id.to_variant()));
-                        }
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::q | gdk::Key::Q => {
-                        app_key.quit();
-                        return glib::Propagation::Stop;
-                    }
-                    _ => {}
+                SessionViewMessage::CopyLog(log) => {
+                    let copy_task = clipboard::write(log);
+                    let toast_task = self.push_toast("Copied session log to clipboard", false);
+                    Task::batch([copy_task, toast_task])
                 }
-            } else {
-                let sidebar_has_focus = GtkWindowExt::focus(&window_key)
-                    .map(|w| {
-                        w == list_box_key.clone().upcast::<gtk::Widget>()
-                            || w.is_ancestor(&list_box_key)
-                    })
-                    .unwrap_or(false);
-
-                match keyval {
-                    gdk::Key::F5 => {
-                        probe_key();
-                        return glib::Propagation::Stop;
+            },
+            Message::OpenModal(kind) => {
+                match kind {
+                    ModalKind::QuickConnect => {
+                        self.modal = Some(ActiveModal::QuickConnect(QuickConnectDialog::new(
+                            self.config.default_protocol,
+                        )));
+                        return operation::focus(quick_connect::target_input_id());
                     }
-                    gdk::Key::F1 => {
-                        shortcuts_key();
-                        return glib::Propagation::Stop;
+                    ModalKind::Discovery => {
+                        let mut state = DiscoveryModalState::open();
+                        let _ = state.begin_scan(self.discovery_tx.clone());
+                        self.modal = Some(ActiveModal::Discovery(state));
                     }
-                    gdk::Key::Delete if sidebar_has_focus => {
-                        if let Some(sel_row) = list_box_key.selected_row() {
-                            let id = sel_row.widget_name().to_string();
-                            let conn_opt = state_key
-                                .borrow()
-                                .connections
-                                .iter()
-                                .find(|c| c.id == id)
-                                .cloned();
-                            if let Some(conn) = conn_opt {
-                                let dialog = adw::MessageDialog::builder()
-                                    .heading("Delete Connection?")
-                                    .body(format!(
-                                        "Are you sure you want to delete \"{}\"? This action cannot be undone.",
-                                        conn.name
-                                    ))
-                                    .build();
-                                dialog.add_response("cancel", "Cancel");
-                                dialog.add_response("delete", "Delete");
-                                dialog.set_response_appearance(
-                                    "delete",
-                                    adw::ResponseAppearance::Destructive,
-                                );
-                                dialog.set_default_response(Some("cancel"));
-                                dialog.set_close_response("cancel");
+                    ModalKind::Import => {
+                        self.modal = Some(ActiveModal::Import(ImportDialog::new()));
+                    }
+                    ModalKind::Export => {
+                        self.modal = Some(ActiveModal::Export(ExportDialog::open(
+                            &self.connections,
+                            self.selected_id.as_deref(),
+                        )));
+                    }
+                    ModalKind::Preferences => {
+                        self.modal = Some(ActiveModal::Preferences);
+                    }
+                    ModalKind::Shortcuts => {
+                        self.modal = Some(ActiveModal::Shortcuts);
+                    }
+                    ModalKind::About => {
+                        self.modal = Some(ActiveModal::About);
+                    }
+                }
+                Task::none()
+            }
+            Message::CloseModal => {
+                if let Some(ActiveModal::Discovery(ref mut d)) = self.modal {
+                    d.cancel();
+                }
+                self.modal = None;
+                Task::none()
+            }
+            Message::ConfirmDelete => {
+                let id = match self.modal.take() {
+                    Some(ActiveModal::ConfirmDelete { conn_id, .. }) => conn_id,
+                    other => {
+                        self.modal = other;
+                        return Task::none();
+                    }
+                };
+                self.delete_connection(id)
+            }
+            Message::QuickConnect(msg) => match msg {
+                QuickConnectMessage::Close => {
+                    self.modal = None;
+                    Task::none()
+                }
+                QuickConnectMessage::ConnectRecent(id) => {
+                    self.modal = None;
+                    if let Some(conn) = self.connections.iter().find(|c| c.id == id).cloned() {
+                        self.begin_launch_saved(conn)
+                    } else {
+                        Task::none()
+                    }
+                }
+                QuickConnectMessage::Connect | QuickConnectMessage::SaveAndConnect => {
+                    let save_it = matches!(msg, QuickConnectMessage::SaveAndConnect);
+                    let built = match &self.modal {
+                        Some(ActiveModal::QuickConnect(qc)) => qc.build_connection(),
+                        _ => return Task::none(),
+                    };
+                    match built {
+                        Ok((conn, pass)) => {
+                            self.modal = None;
+                            let mut tasks = Vec::new();
+                            if save_it {
+                                if let Err(err) =
+                                    storage::update_connections(&mut self.connections, |list| {
+                                        list.push(conn.clone());
+                                    })
+                                {
+                                    return self.push_toast(
+                                        format!("Failed to save connection: {:#}", err),
+                                        true,
+                                    );
+                                }
+                                tray::update_launch_menu(&self.config, &self.connections);
+                                if let Some(ref pw) = pass {
+                                    let id = conn.id.clone();
+                                    let pw = pw.clone();
+                                    tasks.push(Task::perform(
+                                        async move {
+                                            let _ = secrets::set_password(&id, &pw).await;
+                                        },
+                                        |_| Message::DismissToast(0),
+                                    ));
+                                }
+                                tasks.push(self.select_connection(conn.id.clone()));
+                            }
+                            tasks.push(self.launch_connection(conn, pass.unwrap_or_default()));
+                            Task::batch(tasks)
+                        }
+                        Err(err) => {
+                            if let Some(ActiveModal::QuickConnect(qc)) = &mut self.modal {
+                                qc.error = Some(err);
+                            }
+                            Task::none()
+                        }
+                    }
+                }
+                other => {
+                    if let Some(ActiveModal::QuickConnect(qc)) = &mut self.modal {
+                        qc.apply(other);
+                    }
+                    Task::none()
+                }
+            },
+            Message::Credentials(msg) => match msg {
+                CredentialsMessage::Cancel => {
+                    self.modal = None;
+                    Task::none()
+                }
+                CredentialsMessage::Submit => {
+                    let Some(ActiveModal::Credentials(prompt)) = self.modal.take() else {
+                        return Task::none();
+                    };
+                    let mut conn = prompt.connection;
+                    conn.username = prompt.username.trim().to_string();
+                    conn.advanced_settings.rdp_domain = prompt.domain.trim().to_string();
+                    let pass = prompt.password;
 
-                                let state_del = state_key.clone();
-                                let list_box_del = list_box_key.clone();
-                                let window_title_del = window_title_key.clone();
-                                let toast_del = toast_overlay_key.clone();
-                                let sel_row_del = sel_row.clone();
-                                let del_id = conn.id.clone();
-
-                                dialog.connect_response(None, move |d, response| {
-                                    if response == "delete" {
-                                        if commit_connections(&state_del, &toast_del, |connections| connections.retain(|c| c.id != del_id)).is_none() {
-                                            d.close();
-                                            return;
-                                        }
-                                        let del_id_clone = del_id.clone();
-                                        let toast = toast_del.clone();
-                                        glib::MainContext::default().spawn_local(async move {
-                                            if let Err(error) = secrets::delete_password(&del_id_clone).await {
-                                                toast.add_toast(adw::Toast::new(&format!("Connection deleted, but its stored password could not be removed: {:#}", error)));
-                                            }
-                                        });
-                                        list_box_del.remove(&sel_row_del);
-                                        list_box_del.unselect_all();
-                                        window_title_del.set_subtitle(&format!(
-                                            "{} connections",
-                                            state_del.borrow().connections.len()
-                                        ));
-                                        toast_del.add_toast(adw::Toast::new("Connection deleted"));
-                                    }
-                                    d.close();
-                                });
-
-                                dialog.set_transient_for(Some(&window_key));
-                                dialog.present();
-                                return glib::Propagation::Stop;
+                    let mut tasks = Vec::new();
+                    if prompt.remember && prompt.is_saved_connection {
+                        let updated = conn.clone();
+                        if let Err(err) =
+                            storage::update_connections(&mut self.connections, |list| {
+                                if let Some(existing) = list.iter_mut().find(|c| c.id == updated.id)
+                                {
+                                    existing.username = updated.username.clone();
+                                    existing.advanced_settings.rdp_domain =
+                                        updated.advanced_settings.rdp_domain.clone();
+                                }
+                            })
+                        {
+                            tasks.push(self.push_toast(
+                                format!("Could not save credentials: {:#}", err),
+                                true,
+                            ));
+                        }
+                        if let Some(ed) = self.editor.as_mut() {
+                            if ed.connection.id == conn.id {
+                                ed.connection.username = conn.username.clone();
+                                ed.connection.advanced_settings.rdp_domain =
+                                    conn.advanced_settings.rdp_domain.clone();
+                                ed.password = pass.clone();
+                                ed.password_loaded = true;
                             }
                         }
-                    }
-                    gdk::Key::Return if sidebar_has_focus => {
-                        if let Some(sel_row) = list_box_key.selected_row() {
-                            let id = sel_row.widget_name().to_string();
-                            let conn_opt = state_key
-                                .borrow()
-                                .connections
-                                .iter()
-                                .find(|c| c.id == id)
-                                .cloned();
-                            if let Some(conn) = conn_opt {
-                                launch_with_stored_password(conn, launch_session_key.clone(), &toast_overlay_key);
-                                return glib::Propagation::Stop;
-                            }
+                        if !pass.is_empty() {
+                            let id = conn.id.clone();
+                            let pw = pass.clone();
+                            tasks.push(Task::perform(
+                                async move {
+                                    let _ = secrets::set_password(&id, &pw).await;
+                                },
+                                |_| Message::DismissToast(0),
+                            ));
                         }
                     }
-                    _ => {}
+
+                    tasks.push(self.launch_connection_now(conn, pass));
+                    Task::batch(tasks)
                 }
-            }
-
-            glib::Propagation::Proceed
-        });
-        window.add_controller(key_controller);
-
-        // Pin toggling, used by the row star buttons and Ctrl+P
-        let toggle_pin_action = gio::SimpleAction::new("toggle-pin", Some(glib::VariantTy::STRING));
-        let state_for_pin = state.clone();
-        let list_box_for_pin = list_box.clone();
-        let toast_overlay_for_pin = toast_overlay.clone();
-        toggle_pin_action.connect_activate(move |_, param| {
-            let Some(id) = param.and_then(|p| p.get::<String>()) else {
-                return;
-            };
-            let updated =
-                commit_connections(&state_for_pin, &toast_overlay_for_pin, |connections| {
-                    connections.iter_mut().find(|c| c.id == id).map(|c| {
-                        c.pinned = !c.pinned;
-                        c.clone()
-                    })
-                })
-                .flatten();
-            if let Some(conn) = updated {
-                if let Some(row) = find_row(&list_box_for_pin, &conn.id) {
-                    update_connection_row(&row, &conn);
+                other => {
+                    if let Some(ActiveModal::Credentials(prompt)) = &mut self.modal {
+                        prompt.apply(other);
+                    }
+                    Task::none()
                 }
-                list_box_for_pin.invalidate_sort();
-                list_box_for_pin.invalidate_headers();
-            }
-        });
-        window.add_action(&toggle_pin_action);
+            },
+            Message::Discovery(msg) => match msg {
+                DiscoveryMessage::Close => {
+                    if let Some(ActiveModal::Discovery(ref mut d)) = self.modal {
+                        d.cancel();
+                    }
+                    self.modal = None;
+                    Task::none()
+                }
+                DiscoveryMessage::InterfaceSelected(label) => {
+                    if let Some(ActiveModal::Discovery(ref mut d)) = self.modal {
+                        d.selected_interface = Some(label.clone());
+                        if let Some((_, subnet)) = d.interfaces.iter().find(|(l, _)| l == &label) {
+                            d.subnet_input = subnet.clone();
+                        }
+                    }
+                    Task::none()
+                }
+                DiscoveryMessage::SubnetChanged(val) => {
+                    if let Some(ActiveModal::Discovery(ref mut d)) = self.modal {
+                        d.subnet_input = val;
+                    }
+                    Task::none()
+                }
+                DiscoveryMessage::StartScan => {
+                    if let Some(ActiveModal::Discovery(ref mut d)) = self.modal {
+                        if let Err(err) = d.begin_scan(self.discovery_tx.clone()) {
+                            d.status_text = format!("Invalid subnet: {}", err);
+                        }
+                    }
+                    Task::none()
+                }
+                DiscoveryMessage::CancelScan => {
+                    if let Some(ActiveModal::Discovery(ref mut d)) = self.modal {
+                        d.cancel();
+                    }
+                    Task::none()
+                }
+                DiscoveryMessage::ScanUpdate(scan_id, evt) => {
+                    if let Some(ActiveModal::Discovery(ref mut d)) = self.modal {
+                        d.handle_scan_event(scan_id, evt, &self.connections);
+                    }
+                    Task::none()
+                }
+                DiscoveryMessage::AddService(idx) => {
+                    let svc = match &mut self.modal {
+                        Some(ActiveModal::Discovery(d))
+                            if idx < d.dialog.discovered_services.len() =>
+                        {
+                            d.dialog.discovered_services.remove(idx)
+                        }
+                        _ => return Task::none(),
+                    };
+                    let proto = match svc.protocol.to_lowercase().as_str() {
+                        "vnc" => Protocol::Vnc,
+                        "ssh" => Protocol::Ssh,
+                        "spice" => Protocol::Spice,
+                        _ => Protocol::Rdp,
+                    };
+                    let mut conn = Connection::new_with_protocol(proto);
+                    conn.name = svc.name.clone();
+                    conn.host = svc.host.clone();
+                    conn.port = svc.port;
+                    conn.group = "Discovered".to_string();
 
-        // Launch by ID, used by the Recent menu and the tray menu
-        let launch_action =
-            gio::SimpleAction::new("launch-connection", Some(glib::VariantTy::STRING));
-        let state_for_launch_action = state.clone();
-        let list_box_for_launch_action = list_box.clone();
-        let toast_overlay_for_launch_action = toast_overlay.clone();
-        let launch_session_for_action = launch_session.clone();
-        launch_action.connect_activate(move |_, param| {
-            let Some(id) = param.and_then(|p| p.get::<String>()) else {
-                return;
-            };
-            let conn_opt = state_for_launch_action
-                .borrow()
-                .connections
-                .iter()
-                .find(|c| c.id == id)
-                .cloned();
-            let Some(conn) = conn_opt else {
-                toast_overlay_for_launch_action
-                    .add_toast(adw::Toast::new("That connection no longer exists"));
-                return;
-            };
-            if let Some(row) = find_row(&list_box_for_launch_action, &conn.id) {
-                list_box_for_launch_action.select_row(Some(&row));
+                    if let Err(err) = storage::update_connections(&mut self.connections, |list| {
+                        list.push(conn);
+                    }) {
+                        return self.push_toast(format!("Failed to add device: {:#}", err), true);
+                    }
+                    tray::update_launch_menu(&self.config, &self.connections);
+                    self.push_toast(format!("Added '{}'", svc.name), false)
+                }
+            },
+            Message::Import(msg) => match msg {
+                ImportMessage::Close => {
+                    self.modal = None;
+                    Task::none()
+                }
+                ImportMessage::ScanRemmina => {
+                    if let Some(ActiveModal::Import(ref mut dlg)) = self.modal {
+                        dlg.scan_remmina();
+                    }
+                    Task::none()
+                }
+                ImportMessage::ScanSshConfig => {
+                    if let Some(ActiveModal::Import(ref mut dlg)) = self.modal {
+                        dlg.scan_ssh_config();
+                    }
+                    Task::none()
+                }
+                ImportMessage::BrowseFile => Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Import Connections")
+                            .add_filter("Connection Files", &["json", "rdp", "remmina", "config"])
+                            .pick_files()
+                            .await
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|h| h.path().to_path_buf())
+                            .collect()
+                    },
+                    |paths| Message::Import(ImportMessage::FilesPicked(paths)),
+                ),
+                ImportMessage::FilesPicked(paths) => {
+                    if let Some(ActiveModal::Import(ref mut dlg)) = self.modal {
+                        if !paths.is_empty() {
+                            dlg.load_files(paths);
+                        }
+                    }
+                    Task::none()
+                }
+                ImportMessage::ConflictChanged(choice) => {
+                    if let Some(ActiveModal::Import(ref mut dlg)) = self.modal {
+                        dlg.conflict = choice;
+                    }
+                    Task::none()
+                }
+                ImportMessage::ClearStaged => {
+                    if let Some(ActiveModal::Import(ref mut dlg)) = self.modal {
+                        dlg.staged.clear();
+                        dlg.status = None;
+                        dlg.error = None;
+                    }
+                    Task::none()
+                }
+                ImportMessage::CommitImport => {
+                    let (staged, strategy) = match self.modal.take() {
+                        Some(ActiveModal::Import(dlg)) => (dlg.staged, dlg.conflict.to_strategy()),
+                        other => {
+                            self.modal = other;
+                            return Task::none();
+                        }
+                    };
+                    let mut summary = (0usize, 0usize, 0usize);
+                    if let Err(err) = storage::update_connections(&mut self.connections, |list| {
+                        summary = merge_imported_connections(list, staged, strategy);
+                    }) {
+                        return self.push_toast(format!("Import save failed: {:#}", err), true);
+                    }
+                    tray::update_launch_menu(&self.config, &self.connections);
+                    self.trigger_probes();
+                    self.push_toast(
+                        format!(
+                            "Imported {} added, {} updated, {} skipped",
+                            summary.0, summary.1, summary.2
+                        ),
+                        false,
+                    )
+                }
+            },
+            Message::Export(msg) => match msg {
+                ExportMessage::Close => {
+                    self.modal = None;
+                    Task::none()
+                }
+                ExportMessage::ToggleItem(id, checked) => {
+                    if let Some(ActiveModal::Export(ref mut dlg)) = self.modal {
+                        if checked {
+                            dlg.selected_ids.insert(id);
+                        } else {
+                            dlg.selected_ids.remove(&id);
+                        }
+                    }
+                    Task::none()
+                }
+                ExportMessage::SelectAll => {
+                    if let Some(ActiveModal::Export(ref mut dlg)) = self.modal {
+                        dlg.selected_ids = self.connections.iter().map(|c| c.id.clone()).collect();
+                    }
+                    Task::none()
+                }
+                ExportMessage::DeselectAll => {
+                    if let Some(ActiveModal::Export(ref mut dlg)) = self.modal {
+                        dlg.selected_ids.clear();
+                    }
+                    Task::none()
+                }
+                ExportMessage::ExportJsonSelected => Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Export VER Backup (JSON)")
+                            .set_file_name("ver_connections_backup.json")
+                            .add_filter("JSON Backup", &["json"])
+                            .save_file()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    |p| Message::Export(ExportMessage::JsonPathChosen(p)),
+                ),
+                ExportMessage::ExportRdpSelected => {
+                    let default_name = self
+                        .selected_connection()
+                        .map(|c| format!("{}.rdp", c.name.replace(' ', "_")))
+                        .unwrap_or_else(|| "connection.rdp".to_string());
+                    Task::perform(
+                        async move {
+                            rfd::AsyncFileDialog::new()
+                                .set_title("Export RDP File")
+                                .set_file_name(default_name)
+                                .add_filter("RDP File", &["rdp"])
+                                .save_file()
+                                .await
+                                .map(|h| h.path().to_path_buf())
+                        },
+                        |p| Message::Export(ExportMessage::RdpPathChosen(p)),
+                    )
+                }
+                ExportMessage::JsonPathChosen(Some(path)) => {
+                    let selected: Vec<Connection> = match self.modal.take() {
+                        Some(ActiveModal::Export(dlg)) => self
+                            .connections
+                            .iter()
+                            .filter(|c| dlg.selected_ids.contains(&c.id))
+                            .cloned()
+                            .collect(),
+                        other => {
+                            self.modal = other;
+                            self.connections.clone()
+                        }
+                    };
+                    if selected.is_empty() {
+                        return self.push_toast("No connections selected for export", true);
+                    }
+                    let count = selected.len();
+                    match export_connections_json(&selected)
+                        .map_err(|e| e.to_string())
+                        .and_then(|json| std::fs::write(&path, json).map_err(|e| e.to_string()))
+                    {
+                        Ok(()) => self.push_toast(
+                            format!("Exported {} connection(s) to {}", count, path.display()),
+                            false,
+                        ),
+                        Err(err) => self.push_toast(format!("Export failed: {}", err), true),
+                    }
+                }
+                ExportMessage::RdpPathChosen(Some(path)) => {
+                    self.modal = None;
+                    let Some(conn) = self.selected_connection().cloned() else {
+                        return self.push_toast("No connection selected", true);
+                    };
+                    let rdp_content = export_rdp_file(&conn);
+                    match std::fs::write(&path, rdp_content) {
+                        Ok(()) => {
+                            self.push_toast(format!("Exported RDP to {}", path.display()), false)
+                        }
+                        Err(err) => self.push_toast(format!("RDP export failed: {}", err), true),
+                    }
+                }
+                ExportMessage::JsonPathChosen(None) | ExportMessage::RdpPathChosen(None) => {
+                    Task::none()
+                }
+            },
+            Message::Preferences(msg) => match msg {
+                PreferencesMessage::Close => {
+                    self.modal = None;
+                    Task::none()
+                }
+                PreferencesMessage::ThemeChanged(choice) => {
+                    let val = choice.as_config_str().to_string();
+                    let _ = storage::update_config(&mut self.config, |c| c.theme = val);
+                    Task::none()
+                }
+                PreferencesMessage::DefaultProtocolChanged(proto) => {
+                    let _ =
+                        storage::update_config(&mut self.config, |c| c.default_protocol = proto);
+                    Task::none()
+                }
+                PreferencesMessage::AutoConnectLastToggled(val) => {
+                    let _ = storage::update_config(&mut self.config, |c| c.auto_connect_last = val);
+                    Task::none()
+                }
+                PreferencesMessage::DefaultVncColorChanged(level) => {
+                    let _ = storage::update_config(&mut self.config, |c| {
+                        c.default_vnc_color_level = level
+                    });
+                    Task::none()
+                }
+            },
+            Message::Tray(msg) => match msg {
+                TrayMessage::Show => self.open_or_focus_window(),
+                TrayMessage::Connect(id) => {
+                    if let Some(conn) = self.connections.iter().find(|c| c.id == id).cloned() {
+                        let win_task = self.open_or_focus_window();
+                        let launch = self.begin_launch_saved(conn);
+                        Task::batch([win_task, launch])
+                    } else {
+                        Task::none()
+                    }
+                }
+                TrayMessage::Unavailable => self.open_or_focus_window(),
+                TrayMessage::Quit => {
+                    self.shutdown_all_sessions();
+                    iced::exit()
+                }
+            },
+            Message::Shortcut(action) => match action {
+                ShortcutAction::Escape => {
+                    if self.modal.is_some() {
+                        self.update(Message::CloseModal)
+                    } else {
+                        Task::none()
+                    }
+                }
+                ShortcutAction::QuickConnect => {
+                    self.update(Message::OpenModal(ModalKind::QuickConnect))
+                }
+                ShortcutAction::NewConnection => self.create_new_connection(),
+                ShortcutAction::SaveEditor => {
+                    if self.modal.is_none() && self.editor.is_some() {
+                        self.save_current_editor()
+                    } else {
+                        Task::none()
+                    }
+                }
+                ShortcutAction::FocusSearch => operation::focus(sidebar::search_input_id()),
+                ShortcutAction::SelectPrev | ShortcutAction::SelectNext => {
+                    if self.modal.is_some() {
+                        return Task::none();
+                    }
+                    let mut visible: Vec<&Connection> = self.filtered_connections();
+                    visible.sort_by(|a, b| sidebar::compare_connections(a, b));
+                    if visible.is_empty() {
+                        return Task::none();
+                    }
+                    let current_idx = self
+                        .selected_id
+                        .as_deref()
+                        .and_then(|id| visible.iter().position(|c| c.id == id));
+                    let next_idx = match (current_idx, action) {
+                        (Some(i), ShortcutAction::SelectNext) => (i + 1).min(visible.len() - 1),
+                        (Some(i), ShortcutAction::SelectPrev) => i.saturating_sub(1),
+                        (None, _) => 0,
+                        _ => 0,
+                    };
+                    let target_id = visible[next_idx].id.clone();
+                    self.select_connection(target_id)
+                }
+                ShortcutAction::Preferences => {
+                    self.update(Message::OpenModal(ModalKind::Preferences))
+                }
+                ShortcutAction::Discovery => self.update(Message::OpenModal(ModalKind::Discovery)),
+                ShortcutAction::Import => self.update(Message::OpenModal(ModalKind::Import)),
+                ShortcutAction::Export => self.update(Message::OpenModal(ModalKind::Export)),
+                ShortcutAction::Refresh => self.update(Message::RefreshProbes),
+                ShortcutAction::Shortcuts => self.update(Message::OpenModal(ModalKind::Shortcuts)),
+                ShortcutAction::Quit => {
+                    self.shutdown_all_sessions();
+                    iced::exit()
+                }
+                ShortcutAction::ConnectSelected => {
+                    if self.modal.is_some() {
+                        return Task::none();
+                    }
+                    if let Some(conn) = self.selected_connection().cloned() {
+                        self.begin_launch_saved(conn)
+                    } else {
+                        Task::none()
+                    }
+                }
+                ShortcutAction::DeleteSelected => {
+                    if self.modal.is_some() {
+                        return Task::none();
+                    }
+                    self.update(Message::Editor(EditorMessage::DeleteRequested))
+                }
+                ShortcutAction::TogglePinSelected => {
+                    if self.modal.is_some() {
+                        return Task::none();
+                    }
+                    if let Some(id) = self.selected_id.clone() {
+                        self.toggle_pin(id)
+                    } else {
+                        Task::none()
+                    }
+                }
+            },
+            Message::Quit => {
+                self.shutdown_all_sessions();
+                iced::exit()
             }
-            launch_with_stored_password(
-                conn,
-                launch_session_for_action.clone(),
-                &toast_overlay_for_launch_action,
-            );
-        });
-        window.add_action(&launch_action);
+        }
+    }
 
-        // Placeholder shown as insensitive when there is no launch history
-        let no_recent_action = gio::SimpleAction::new("no-recent", None);
-        no_recent_action.set_enabled(false);
-        window.add_action(&no_recent_action);
+    fn selected_connection(&self) -> Option<&Connection> {
+        let id = self.selected_id.as_deref()?;
+        self.connections.iter().find(|c| c.id == id)
+    }
 
-        // Rebuild the Recent menu each time it opens
-        let state_for_recent = state.clone();
-        recent_btn.set_create_popup_func(move |_| {
-            recent_menu.remove_all();
-            let st = state_for_recent.borrow();
-            let recent = recent_connections(&st.config.borrow(), &st.connections);
-            if recent.is_empty() {
-                recent_menu.append(Some("No Recent Connections"), Some("win.no-recent"));
-            }
-            for conn in recent {
-                let item = gio::MenuItem::new(Some(&tray::menu_label(&conn.name)), None);
-                item.set_action_and_target_value(
-                    Some("win.launch-connection"),
-                    Some(&conn.id.to_variant()),
-                );
-                recent_menu.append_item(&item);
-            }
-        });
+    pub fn subscription(&self) -> Subscription<Message> {
+        let mut subs = vec![
+            window::close_requests().map(Message::WindowCloseRequested),
+            window::close_events().map(Message::WindowClosed),
+            system::theme_changes().map(Message::SystemThemeChanged),
+            event::listen_with(|evt, status, _win| {
+                let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = evt
+                else {
+                    return None;
+                };
+                map_shortcut(&key, modifiers, status == event::Status::Captured)
+                    .map(Message::Shortcut)
+            }),
+            channel_subscription("ver_session_bus", self.session_rx.clone())
+                .map(Message::SessionEvent),
+            channel_subscription("ver_discovery_bus", self.discovery_rx.clone())
+                .map(|(id, ev)| Message::Discovery(DiscoveryMessage::ScanUpdate(id, ev))),
+            channel_subscription("ver_probe_bus", self.probe_rx.clone())
+                .map(|(id, status)| Message::ProbeUpdate(id, status)),
+        ];
 
-        {
-            let st = state.borrow();
-            tray::update_launch_menu(&st.config.borrow(), &st.connections);
+        if let Some(tray_rx) = &self.tray_rx {
+            subs.push(channel_subscription("ver_tray_bus", tray_rx.clone()).map(Message::Tray));
         }
 
-        // Auto-connect Last Session on startup
-        let auto_connect_target = {
-            let st = state.borrow();
-            let config = st.config.borrow();
-            config.auto_connect_target(&st.connections).cloned()
+        Subscription::batch(subs)
+    }
+
+    pub fn view(&self) -> Element<'_, Message> {
+        let drag_title = mouse_area(
+            container(
+                row![
+                    icon(IconKind::Rdp, 18.0),
+                    text("VER").size(15),
+                    text("Remote Connection Manager")
+                        .size(12)
+                        .style(|t: &Theme| text::Style {
+                            color: Some(VerColors::from_theme(t).text_muted),
+                        }),
+                    space::horizontal(),
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center),
+            )
+            .width(Length::Fill)
+            .padding([6, 4]),
+        )
+        .on_press(Message::DragWindow)
+        .on_double_click(Message::ToggleMaximizeWindow);
+
+        let close_tip = if tray::is_available() {
+            "Hide to Tray"
+        } else {
+            "Close"
+        };
+        let window_controls = row![
+            tooltip(
+                button(icon(IconKind::Minimize, 14.0))
+                    .on_press(Message::MinimizeWindow)
+                    .padding([7, 9])
+                    .style(theme::ghost_button),
+                text("Minimize").size(12),
+                tooltip::Position::Bottom,
+            )
+            .gap(4)
+            .padding(6)
+            .style(theme::surface_card_container),
+            tooltip(
+                button(icon(IconKind::Maximize, 13.0))
+                    .on_press(Message::ToggleMaximizeWindow)
+                    .padding([7, 9])
+                    .style(theme::ghost_button),
+                text("Maximize / Restore").size(12),
+                tooltip::Position::Bottom,
+            )
+            .gap(4)
+            .padding(6)
+            .style(theme::surface_card_container),
+            tooltip(
+                button(icon(IconKind::Close, 14.0))
+                    .on_press(Message::CloseWindowButton)
+                    .padding([7, 9])
+                    .style(theme::window_close_button),
+                text(close_tip).size(12),
+                tooltip::Position::Bottom,
+            )
+            .gap(4)
+            .padding(6)
+            .style(theme::surface_card_container),
+        ]
+        .spacing(2)
+        .align_y(Vertical::Center);
+
+        let toolbar = container(
+            row![
+                drag_title,
+                toolbar_icon_button(
+                    IconKind::Bolt,
+                    "Quick Connect (Ctrl+K)",
+                    Message::OpenModal(ModalKind::QuickConnect),
+                ),
+                toolbar_icon_button(
+                    IconKind::Radar,
+                    "Network Discovery (Ctrl+D)",
+                    Message::OpenModal(ModalKind::Discovery),
+                ),
+                toolbar_icon_button(
+                    IconKind::Import,
+                    "Import Connections (Ctrl+I)",
+                    Message::OpenModal(ModalKind::Import),
+                ),
+                toolbar_icon_button(
+                    IconKind::Export,
+                    "Export Connections (Ctrl+E)",
+                    Message::OpenModal(ModalKind::Export),
+                ),
+                toolbar_icon_button(
+                    IconKind::Refresh,
+                    "Refresh Reachability (F5)",
+                    Message::RefreshProbes,
+                ),
+                toolbar_icon_button(
+                    IconKind::Settings,
+                    "Preferences (Ctrl+,)",
+                    Message::OpenModal(ModalKind::Preferences),
+                ),
+                toolbar_icon_button(
+                    IconKind::Keyboard,
+                    "Keyboard Shortcuts (F1)",
+                    Message::OpenModal(ModalKind::Shortcuts),
+                ),
+                toolbar_icon_button(
+                    IconKind::Info,
+                    "About VER",
+                    Message::OpenModal(ModalKind::About),
+                ),
+                container(rule::vertical(1)).height(Length::Fixed(20.0)),
+                window_controls,
+            ]
+            .spacing(4)
+            .align_y(Vertical::Center),
+        )
+        .padding([5, 10])
+        .width(Length::Fill)
+        .style(theme::toolbar_container);
+
+        let sidebar_view = sidebar::view(
+            &self.connections,
+            self.selected_id.as_deref(),
+            &self.search_query,
+            &self.host_statuses,
+            &self.active_sessions,
+            &self.failed_sessions,
+            &self.pending_tunnels,
+        )
+        .map(Message::Sidebar);
+
+        let right_content: Element<'_, Message> = match &self.right_pane {
+            RightPane::Session(id) => {
+                if let Some(sess) = self.active_sessions.get(id) {
+                    session::view_active_session(sess).map(Message::SessionView)
+                } else if let Some(pending) = self.pending_tunnels.get(id) {
+                    session::view_pending_tunnel(id, pending).map(Message::SessionView)
+                } else if let Some(failed) = self.failed_sessions.get(id) {
+                    session::view_failed_session(failed).map(Message::SessionView)
+                } else if let Some(ed) = &self.editor {
+                    ed.view(false, false).map(Message::Editor)
+                } else {
+                    self.view_welcome()
+                }
+            }
+            RightPane::Editor => {
+                if let Some(ed) = &self.editor {
+                    let is_active = self.active_sessions.contains_key(&ed.connection.id);
+                    let is_pending = self.pending_tunnels.contains_key(&ed.connection.id);
+                    ed.view(is_active, is_pending).map(Message::Editor)
+                } else {
+                    self.view_welcome()
+                }
+            }
+            RightPane::Welcome => self.view_welcome(),
         };
 
-        if let Some(conn) = auto_connect_target {
-            if let Some(row) = find_row(&list_box, &conn.id) {
-                list_box.select_row(Some(&row));
-            }
-
-            launch_with_stored_password(conn, launch_session.clone(), &toast_overlay);
+        let mut root_col = column![toolbar, rule::horizontal(1)];
+        if let Some(banner) = &self.corrupt_banner {
+            root_col = root_col.push(
+                container(info_banner(
+                    banner,
+                    false,
+                    Some(Message::DismissCorruptBanner),
+                ))
+                .padding([8, 12]),
+            );
         }
 
-        window
+        let workspace = row![
+            sidebar_view,
+            rule::vertical(1),
+            container(right_content)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill),
+        ]
+        .height(Length::Fill);
+
+        root_col = root_col.push(workspace);
+
+        let framed = container(root_col)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::window_frame_container);
+
+        // Frameless CSD window edge resize strips (so Wayland/X11 edge dragging works smoothly).
+        let resize_handle = |dir: window::Direction,
+                             w: Length,
+                             h: Length,
+                             cursor: mouse::Interaction|
+         -> Element<'_, Message> {
+            mouse_area(space().width(w).height(h))
+                .on_press(Message::DragResizeWindow(dir))
+                .interaction(cursor)
+                .into()
+        };
+
+        let resize_overlay = column![
+            row![
+                resize_handle(
+                    window::Direction::NorthWest,
+                    Length::Fixed(6.0),
+                    Length::Fixed(3.0),
+                    mouse::Interaction::ResizingDiagonallyDown,
+                ),
+                resize_handle(
+                    window::Direction::North,
+                    Length::Fill,
+                    Length::Fixed(3.0),
+                    mouse::Interaction::ResizingVertically,
+                ),
+                resize_handle(
+                    window::Direction::NorthEast,
+                    Length::Fixed(6.0),
+                    Length::Fixed(3.0),
+                    mouse::Interaction::ResizingDiagonallyUp,
+                ),
+            ],
+            row![
+                resize_handle(
+                    window::Direction::West,
+                    Length::Fixed(4.0),
+                    Length::Fill,
+                    mouse::Interaction::ResizingHorizontally,
+                ),
+                space().width(Length::Fill).height(Length::Fill),
+                resize_handle(
+                    window::Direction::East,
+                    Length::Fixed(4.0),
+                    Length::Fill,
+                    mouse::Interaction::ResizingHorizontally,
+                ),
+            ]
+            .height(Length::Fill),
+            row![
+                resize_handle(
+                    window::Direction::SouthWest,
+                    Length::Fixed(6.0),
+                    Length::Fixed(5.0),
+                    mouse::Interaction::ResizingDiagonallyUp,
+                ),
+                resize_handle(
+                    window::Direction::South,
+                    Length::Fill,
+                    Length::Fixed(5.0),
+                    mouse::Interaction::ResizingVertically,
+                ),
+                resize_handle(
+                    window::Direction::SouthEast,
+                    Length::Fixed(6.0),
+                    Length::Fixed(5.0),
+                    mouse::Interaction::ResizingDiagonallyDown,
+                ),
+            ],
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let mut layers: Vec<Element<'_, Message>> = vec![framed.into(), resize_overlay.into()];
+
+        let recent = recent_connections(&self.config, &self.connections);
+        if let Some(modal) = &self.modal {
+            let modal_el: Element<'_, Message> = match modal {
+                ActiveModal::QuickConnect(qc) => qc.view(recent).map(Message::QuickConnect),
+                ActiveModal::Credentials(cred) => cred.view().map(Message::Credentials),
+                ActiveModal::Discovery(d) => d.view().map(Message::Discovery),
+                ActiveModal::Import(imp) => imp.view().map(Message::Import),
+                ActiveModal::Export(exp) => exp
+                    .view(&self.connections, self.selected_connection())
+                    .map(Message::Export),
+                ActiveModal::Preferences => {
+                    PreferencesWindow::view(&self.config).map(Message::Preferences)
+                }
+                ActiveModal::Shortcuts => ShortcutsDialog::view(Message::CloseModal),
+                ActiveModal::About => ShortcutsDialog::view_about(Message::CloseModal),
+                ActiveModal::ConfirmDelete { conn_name, .. } => {
+                    let body = text(format!(
+                        "Are you sure you want to delete '{}' and remove any stored keyring password?",
+                        conn_name
+                    ))
+                    .size(13);
+                    let footer = row![
+                        button(text("Cancel").size(13))
+                            .on_press(Message::CloseModal)
+                            .padding([8, 14])
+                            .style(theme::secondary_button),
+                        space::horizontal(),
+                        button(text("Delete").size(13))
+                            .on_press(Message::ConfirmDelete)
+                            .padding([8, 16])
+                            .style(theme::danger_button),
+                    ]
+                    .align_y(Vertical::Center);
+                    modal_overlay(
+                        "Delete Connection?",
+                        body.into(),
+                        Some(footer.into()),
+                        420.0,
+                        Message::CloseModal,
+                    )
+                }
+            };
+            layers.push(modal_el);
+        }
+
+        if !self.toasts.is_empty() {
+            layers.push(toast_stack(&self.toasts, Message::DismissToast));
+        }
+
+        stack(layers)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
+
+    fn view_welcome(&self) -> Element<'_, Message> {
+        let body = column![
+            icon(IconKind::Rdp, 42.0),
+            text("Welcome to VER").size(22),
+            text("Select a connection from the sidebar, create a new profile, or launch Quick Connect.")
+                .size(13)
+                .style(|t: &Theme| text::Style {
+                    color: Some(VerColors::from_theme(t).text_muted),
+                }),
+            row![
+                button(
+                    row![
+                        colored_icon(IconKind::Plus, 14.0, iced::Color::WHITE),
+                        text("New Connection").size(13)
+                    ]
+                    .spacing(6)
+                    .align_y(Vertical::Center)
+                )
+                .on_press(Message::Sidebar(SidebarMessage::NewConnection))
+                .padding([9, 16])
+                .style(theme::primary_button),
+                button(
+                    row![icon(IconKind::Bolt, 14.0), text("Quick Connect (Ctrl+K)").size(13)]
+                        .spacing(6)
+                        .align_y(Vertical::Center)
+                )
+                .on_press(Message::OpenModal(ModalKind::QuickConnect))
+                .padding([9, 16])
+                .style(theme::secondary_button),
+            ]
+            .spacing(10),
+        ]
+        .spacing(14)
+        .align_x(Alignment::Center);
+
+        container(body)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .padding(32)
+            .into()
+    }
+}
+
+fn map_shortcut(key: &Key, modifiers: Modifiers, captured: bool) -> Option<ShortcutAction> {
+    if matches!(key, Key::Named(Named::Escape)) {
+        return Some(ShortcutAction::Escape);
+    }
+    if matches!(key, Key::Named(Named::F1)) {
+        return Some(ShortcutAction::Shortcuts);
+    }
+    if matches!(key, Key::Named(Named::F5)) {
+        return Some(ShortcutAction::Refresh);
+    }
+
+    if modifiers.control() && !modifiers.alt() {
+        if let Key::Character(c) = key {
+            return match c.to_ascii_lowercase().as_str() {
+                "k" => Some(ShortcutAction::QuickConnect),
+                "n" => Some(ShortcutAction::NewConnection),
+                "s" => Some(ShortcutAction::SaveEditor),
+                "f" => Some(ShortcutAction::FocusSearch),
+                "," => Some(ShortcutAction::Preferences),
+                "d" => Some(ShortcutAction::Discovery),
+                "i" => Some(ShortcutAction::Import),
+                "e" => Some(ShortcutAction::Export),
+                "r" => Some(ShortcutAction::Refresh),
+                "q" => Some(ShortcutAction::Quit),
+                "p" => Some(ShortcutAction::TogglePinSelected),
+                "?" | "/" => Some(ShortcutAction::Shortcuts),
+                _ => None,
+            };
+        }
+    }
+
+    if !captured && modifiers.is_empty() {
+        match key {
+            Key::Named(Named::Enter) => return Some(ShortcutAction::ConnectSelected),
+            Key::Named(Named::Delete) => return Some(ShortcutAction::DeleteSelected),
+            Key::Named(Named::ArrowUp) => return Some(ShortcutAction::SelectPrev),
+            Key::Named(Named::ArrowDown) => return Some(ShortcutAction::SelectNext),
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn channel_subscription<T: Send + 'static>(
+    id: &'static str,
+    rx: async_channel::Receiver<T>,
+) -> Subscription<T> {
+    struct ChannelKey<T>(&'static str, async_channel::Receiver<T>);
+
+    impl<T> std::hash::Hash for ChannelKey<T> {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            self.0.hash(state);
+        }
+    }
+
+    Subscription::run_with(ChannelKey(id, rx), |ChannelKey(_, rx)| {
+        let rx = rx.clone();
+        iced::stream::channel(
+            64,
+            move |mut output: iced::futures::channel::mpsc::Sender<T>| async move {
+                use iced::futures::SinkExt;
+                while let Ok(item) = rx.recv().await {
+                    if output.send(item).await.is_err() {
+                        break;
+                    }
+                }
+                iced::futures::future::pending::<()>().await;
+            },
+        )
+    })
 }

@@ -1,29 +1,43 @@
 use super::check_launch_host;
 use crate::models::{format_host_port, Connection, Protocol, SshDestination};
+#[cfg(unix)]
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, TcpListener};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::{TcpStream, UnixStream};
+#[cfg(unix)]
 use tokio::sync::oneshot;
+#[cfg(unix)]
 use tokio::task::JoinSet;
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 const OPEN_POLL_INTERVAL: Duration = Duration::from_millis(50);
+#[cfg(unix)]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(unix)]
 const MAX_CONNECTIONS: usize = 8;
 
 /// Owns the foreground SSH process and the loopback listener for one viewer.
 pub struct SshTunnel {
     child: Child,
+    #[cfg(unix)]
     relay: Option<ViewerRelay>,
+    #[cfg(unix)]
     _socket_dir: tempfile::TempDir,
     pub local_port: u16,
 }
@@ -36,14 +50,54 @@ impl SshTunnel {
 
 impl Drop for SshTunnel {
     fn drop(&mut self) {
+        #[cfg(unix)]
         drop(self.relay.take());
         if self.child.try_wait().ok().flatten().is_none() {
-            // The foreground SSH process and its ProxyCommand children share this group.
-            unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL) };
+            #[cfg(unix)]
+            {
+                // The foreground SSH process and its ProxyCommand children share this group.
+                unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL) };
+            }
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
     }
+}
+
+/// Forward only the configured destination to a local TCP port (used on Windows where
+/// OpenSSH does not support ControlMaster Unix sockets).
+pub fn build_windows_tunnel_args(
+    conn: &Connection,
+    local_port: u16,
+) -> Result<Vec<String>, String> {
+    let gateway = SshDestination::parse(&conn.advanced_settings.ssh_tunnel_host)
+        .map_err(|err| format!("SSH tunnel: {}", err))?;
+    let mut args: Vec<String> = [
+        "-N",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "ServerAliveInterval=30",
+        "-L",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    args.push(format!(
+        "127.0.0.1:{}:{}",
+        local_port,
+        format_host_port(&conn.host, conn.resolve_port())
+    ));
+    if let Some(port) = gateway.port {
+        args.extend(["-p".to_string(), port.to_string()]);
+    }
+    super::push_identity(&mut args, &conn.advanced_settings.ssh_tunnel_identity_file);
+    args.extend(["--".to_string(), gateway.target()]);
+    Ok(args)
 }
 
 /// Forward only the configured destination to a socket in a private directory.
@@ -99,9 +153,96 @@ pub(crate) fn open_ssh_tunnel_cancellable(
     conn: &Connection,
     cancelled: &AtomicBool,
 ) -> Result<SshTunnel, String> {
-    open_ssh_tunnel_with(conn, Command::new("ssh"), OPEN_TIMEOUT, cancelled)
+    #[cfg(unix)]
+    {
+        open_ssh_tunnel_with(conn, Command::new("ssh"), OPEN_TIMEOUT, cancelled)
+    }
+    #[cfg(windows)]
+    {
+        open_ssh_tunnel_windows(conn, OPEN_TIMEOUT, cancelled)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (conn, cancelled);
+        Err("SSH tunneling is not supported on this platform".into())
+    }
 }
 
+#[cfg(windows)]
+fn open_ssh_tunnel_windows(
+    conn: &Connection,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> Result<SshTunnel, String> {
+    use std::io::Read;
+    use std::net::{SocketAddr, TcpStream as StdTcpStream};
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    check_launch_host(conn)?;
+    conn.validate_fields()?;
+    let rdp = matches!(conn.protocol, Protocol::Rdp | Protocol::Xrdp);
+    if rdp && !conn.advanced_settings.rdp_gateway.trim().is_empty() {
+        return Err("Choose either an SSH tunnel or an RD Gateway for this connection.".into());
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Err("SSH tunnel cancelled".into());
+    }
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .map_err(|err| format!("Could not reserve local port for SSH tunnel: {}", err))?;
+    let local_port = listener.local_addr().map_err(|err| err.to_string())?.port();
+    drop(listener);
+
+    let child = Command::new("ssh.exe")
+        .args(build_windows_tunnel_args(conn, local_port)?)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("Failed to start ssh.exe for the tunnel: {}", err))?;
+
+    let mut tunnel = SshTunnel { child, local_port };
+    let gateway = conn.advanced_settings.ssh_tunnel_host.trim();
+    let deadline = Instant::now() + timeout;
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, local_port));
+
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("SSH tunnel cancelled".into());
+        }
+        if let Some(status) = tunnel.child.try_wait().map_err(|err| err.to_string())? {
+            let mut diagnostics = String::new();
+            if let Some(mut err_pipe) = tunnel.take_stderr() {
+                let _ = err_pipe.read_to_string(&mut diagnostics);
+            }
+            let message = diagnostics
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with("Warning: Permanently added"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(if message.is_empty() {
+                format!("SSH tunnel through {} exited ({})", gateway, status)
+            } else {
+                format!("SSH tunnel through {} failed: {}", gateway, message)
+            });
+        }
+        if StdTcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok() {
+            return Ok(tunnel);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "SSH tunnel through {} did not open in time",
+                gateway
+            ));
+        }
+        thread::sleep(OPEN_POLL_INTERVAL);
+    }
+}
+
+#[cfg(unix)]
 fn private_socket_dir() -> io::Result<tempfile::TempDir> {
     // Unix socket paths have a small fixed limit even when TMPDIR is long.
     tempfile::Builder::new()
@@ -110,6 +251,7 @@ fn private_socket_dir() -> io::Result<tempfile::TempDir> {
         .tempdir_in("/tmp")
 }
 
+#[cfg(unix)]
 fn open_ssh_tunnel_with(
     conn: &Connection,
     mut ssh: Command,
@@ -203,6 +345,7 @@ fn open_ssh_tunnel_with(
     }
 }
 
+#[cfg(unix)]
 fn set_nonblocking(stderr: &ChildStderr, nonblocking: bool) -> io::Result<()> {
     let fd = stderr.as_raw_fd();
     // SAFETY: stderr owns the open pipe descriptor throughout both fcntl calls.
@@ -221,11 +364,13 @@ fn set_nonblocking(stderr: &ChildStderr, nonblocking: bool) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 struct ViewerRelay {
     stop: Option<oneshot::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
+#[cfg(unix)]
 impl ViewerRelay {
     fn start(
         listener: TcpListener,
@@ -267,6 +412,7 @@ impl ViewerRelay {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ViewerRelay {
     fn drop(&mut self) {
         drop(self.stop.take());
@@ -276,6 +422,7 @@ impl Drop for ViewerRelay {
     }
 }
 
+#[cfg(unix)]
 async fn relay_connection(
     mut viewer: TcpStream,
     socket: PathBuf,
@@ -307,6 +454,7 @@ async fn relay_connection(
     Ok(())
 }
 
+#[cfg(unix)]
 async fn read_connect_request(viewer: &mut TcpStream, authority: &str) -> io::Result<bool> {
     let mut headers = Vec::new();
     while headers.len() < 4096 {
@@ -322,6 +470,26 @@ async fn read_connect_request(viewer: &mut TcpStream, authority: &str) -> io::Re
 }
 
 #[cfg(test)]
+mod cross_platform_tests {
+    use super::*;
+
+    #[test]
+    fn windows_tunnel_args_forward_loopback_tcp_port() {
+        let mut conn = Connection::new_with_protocol(Protocol::Rdp);
+        conn.host = "10.0.0.5".into();
+        conn.port = 3389;
+        conn.advanced_settings.ssh_tunnel_host = "ops@bastion.example.test:2222".into();
+        let args = build_windows_tunnel_args(&conn, 54321).unwrap();
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-L", "127.0.0.1:54321:10.0.0.5:3389"]));
+        assert!(args.windows(2).any(|pair| pair == ["-p", "2222"]));
+        assert!(!args.iter().any(|a| a == "-M" || a == "-S"));
+        assert_eq!(args.last().unwrap(), "ops@bastion.example.test");
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::io::Write;

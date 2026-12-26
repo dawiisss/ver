@@ -1,5 +1,7 @@
-use ver::models::{AppConfig, Connection};
-use ver::ui::{ConnectionEditor, DiscoveredService, DiscoveryDialog, MainWindow};
+use ver::models::{AppConfig, Connection, Protocol};
+use ver::ui::preferences::{PreferencesMessage, ThemeChoice};
+use ver::ui::quick_connect::{QuickConnectDialog, QuickConnectMessage};
+use ver::ui::{ConnectionEditor, DiscoveredService, DiscoveryDialog, MainWindow, Message};
 
 #[test]
 fn test_main_window_initialization_and_filtering() {
@@ -108,8 +110,6 @@ fn test_discovery_dialog_add_services() {
 
 #[test]
 fn test_discovery_dialog_filter_already_added() {
-    use ver::models::{Connection, Protocol};
-
     let mut dialog = DiscoveryDialog::new();
     dialog.add_service(DiscoveredService {
         name: "Remote Mac".to_string(),
@@ -160,7 +160,6 @@ fn test_active_session_tracking() {
         .map(|s| s.load(Ordering::SeqCst))
         .unwrap_or(false));
 
-    // Simulate session termination
     is_running_1.store(false, Ordering::SeqCst);
     assert!(!sessions
         .get("conn-1")
@@ -168,219 +167,149 @@ fn test_active_session_tracking() {
         .unwrap_or(false));
 }
 
-fn find_widget(
-    widget: &gtk::Widget,
-    matches: &impl Fn(&gtk::Widget) -> bool,
-) -> Option<gtk::Widget> {
-    use gtk::prelude::*;
-    if matches(widget) {
-        return Some(widget.clone());
-    }
-    let mut child = widget.first_child();
-    while let Some(widget) = child {
-        if let Some(found) = find_widget(&widget, matches) {
-            return Some(found);
-        }
-        child = widget.next_sibling();
-    }
-    None
+#[test]
+fn iced_quick_connect_rejects_a_superseded_target() {
+    let mut qc = QuickConnectDialog::new(Protocol::Rdp);
+
+    qc.apply(QuickConnectMessage::TargetChanged(
+        "ssh://alice@first.example.test:2222".to_string(),
+    ));
+    assert_eq!(qc.host, "first.example.test");
+    assert_eq!(qc.protocol, Protocol::Ssh);
+    assert_eq!(qc.port_text, "2222");
+    assert!(qc.can_submit());
+
+    // Entering an invalid target must clear the superseded host and block submission.
+    qc.apply(QuickConnectMessage::TargetChanged(
+        "rdp://second.example.test:invalid".to_string(),
+    ));
+    assert!(qc.error.is_some());
+    assert!(qc.host.is_empty());
+    assert!(!qc.can_submit());
+    assert!(qc.build_connection().is_err());
+
+    // Entering a valid target recovers cleanly.
+    qc.apply(QuickConnectMessage::TargetChanged(
+        "vnc://second.example.test:5999".to_string(),
+    ));
+    assert!(qc.error.is_none());
+    let (conn1, _) = qc.build_connection().unwrap();
+    assert_eq!(conn1.host, "second.example.test");
+    assert_eq!((conn1.protocol, conn1.port), (Protocol::Vnc, 5999));
+    assert!(conn1.username.is_empty());
+
+    // Editing host manually clears target_address while keeping protocol/port.
+    qc.apply(QuickConnectMessage::HostChanged(
+        "manual.example.test".to_string(),
+    ));
+    assert!(qc.target_address.is_empty());
+    assert!(qc.error.is_none());
+    let (conn2, _) = qc.build_connection().unwrap();
+    assert_eq!(conn2.host, "manual.example.test");
+    assert_eq!((conn2.protocol, conn2.port), (Protocol::Vnc, 5999));
 }
 
 #[test]
-#[ignore = "Requires a GTK display server"]
-fn gtk_quick_connect_rejects_a_superseded_target() {
-    use gtk::prelude::*;
-    use libadwaita as adw;
-    use libadwaita::prelude::PreferencesRowExt;
-    use std::{cell::RefCell, rc::Rc};
-    use ver::{ui::QuickConnectDialog, Protocol};
+fn iced_preferences_update_and_shutdown() {
+    let mut app = MainWindow::new(vec![], AppConfig::default());
+    assert_eq!(app.config.theme, "default");
 
-    adw::init().unwrap();
-    let parent = gtk::Window::new();
-    let submitted = Rc::new(RefCell::new(Vec::new()));
-    let connect = submitted.clone();
-    let save = submitted.clone();
-    QuickConnectDialog::show(
-        &parent,
-        Protocol::Rdp,
-        move |conn, _| connect.borrow_mut().push(("connect", conn)),
-        move |conn, _| {
-            save.borrow_mut().push(("save", conn));
-            false // Keep the dialog open for the next submission.
+    let _ = app.update(Message::Preferences(PreferencesMessage::ThemeChanged(
+        ThemeChoice::Dark,
+    )));
+    assert_eq!(app.config.theme, "dark");
+
+    let _ = app.update(Message::Preferences(
+        PreferencesMessage::DefaultProtocolChanged(Protocol::Ssh),
+    ));
+    assert_eq!(app.config.default_protocol, Protocol::Ssh);
+
+    app.shutdown_all_sessions();
+    assert!(app.pending_tunnels.is_empty());
+}
+
+#[test]
+fn iced_failed_session_retains_error_reason_and_logs() {
+    use ver::ui::session::{ExternalSessionEvent, SessionBusEvent};
+    use ver::ui::window::RightPane;
+
+    let mut conn = Connection::new_with_protocol(Protocol::Rdp);
+    conn.name = "Broken RDP".to_string();
+    conn.host = "192.0.2.1".to_string();
+    let conn_id = conn.id.clone();
+
+    let mut app = MainWindow::new(vec![conn.clone()], AppConfig::default());
+    // Simulate a tracked child exiting non-zero after logging stderr.
+    #[cfg(unix)]
+    let child = std::process::Command::new("sh")
+        .args(["-c", "exit 0"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    #[cfg(windows)]
+    let child = std::process::Command::new("cmd")
+        .args(["/C", "exit 0"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, _rx) = async_channel::bounded(8);
+    let session = ver::ui::session::start_tracking(child, None, &conn, 42, tx);
+    app.active_sessions.insert(conn_id.clone(), session);
+    app.right_pane = RightPane::Session(conn_id.clone());
+
+    let _ = app.update(Message::SessionEvent(SessionBusEvent {
+        conn_id: conn_id.clone(),
+        token: 42,
+        event: ExternalSessionEvent::Log("ERRCONNECT_AUTHENTICATION_FAILED\n".to_string()),
+    }));
+    let _ = app.update(Message::SessionEvent(SessionBusEvent {
+        conn_id: conn_id.clone(),
+        token: 42,
+        event: ExternalSessionEvent::Exit {
+            success: false,
+            exit_code: Some(131),
+            handed_off: false,
         },
-    );
-    let dialog = gtk::Window::list_toplevels()
-        .into_iter()
-        .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
-        .find(|window| window.title().as_deref() == Some("Quick Connect"))
-        .unwrap();
-    let entry = |title: &str| {
-        find_widget(dialog.upcast_ref(), &|widget| {
-            widget
-                .downcast_ref::<adw::EntryRow>()
-                .is_some_and(|row| row.title() == title)
-        })
-        .unwrap()
-        .downcast::<adw::EntryRow>()
-        .unwrap()
-    };
-    let button = |label: &str| {
-        find_widget(dialog.upcast_ref(), &|widget| {
-            widget
-                .downcast_ref::<gtk::Button>()
-                .is_some_and(|b| b.label().as_deref() == Some(label))
-        })
-        .unwrap()
-        .downcast::<gtk::Button>()
-        .unwrap()
-    };
-    let target = entry("Target Address");
-    let host = entry("Host");
-    let connect = button("Connect");
-    let save = button("Save & Connect");
-    let banner = find_widget(dialog.upcast_ref(), &|widget| widget.is::<adw::Banner>())
-        .unwrap()
-        .downcast::<adw::Banner>()
-        .unwrap();
+    }));
 
-    target.set_text("ssh://alice@first.example.test:2222");
-    assert_eq!(host.text(), "first.example.test");
-    assert!(connect.is_sensitive() && save.is_sensitive());
-    target.set_text("rdp://second.example.test:invalid");
-    assert!(banner.is_revealed());
-    assert!(host.text().is_empty());
-    assert!(!connect.is_sensitive() && !save.is_sensitive());
-    save.emit_clicked();
-    connect.emit_clicked();
-    assert!(submitted.borrow().is_empty());
-
-    target.set_text("vnc://second.example.test:5999");
-    assert!(!banner.is_revealed());
-    save.emit_clicked();
-    host.set_text("manual.example.test");
-    assert!(target.text().is_empty());
-    assert!(!banner.is_revealed());
-    connect.emit_clicked();
-    let submissions = submitted.borrow();
-    assert_eq!(submissions.len(), 2);
-    for ((action, conn), expected) in submissions.iter().zip([
-        ("save", "second.example.test"),
-        ("connect", "manual.example.test"),
-    ]) {
-        assert_eq!((*action, conn.host.as_str()), expected);
-        assert_eq!((conn.protocol, conn.port), (Protocol::Vnc, 5999));
-        assert!(conn.username.is_empty());
-    }
+    assert!(!app.active_sessions.contains_key(&conn_id));
+    assert_eq!(app.right_pane, RightPane::Session(conn_id.clone()));
+    let failed = app
+        .failed_sessions
+        .get(&conn_id)
+        .expect("failed session should be preserved for user inspection");
+    assert!(failed.reason.contains("131"));
+    assert!(failed.log_text.contains("ERRCONNECT_AUTHENTICATION_FAILED"));
+    assert_eq!(failed.summary_line(), "ERRCONNECT_AUTHENTICATION_FAILED");
+    assert!(app.toasts.iter().any(|t| t.is_error));
 }
 
 #[test]
-#[ignore = "Requires a GTK display server"]
-fn gtk_launch_preferences_and_shutdown() {
-    use gtk::prelude::*;
-    use gtk::{gio, glib};
-    use libadwaita as adw;
-    use libadwaita::prelude::{ComboRowExt, PreferencesRowExt};
-    use std::os::unix::fs::PermissionsExt;
+fn iced_rdp_without_password_opens_credentials_prompt() {
+    use ver::ui::editor::EditorMessage;
+    use ver::ui::window::ActiveModal;
 
-    const CHILD: &str = "VER_GTK_SMOKE_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let dir = tempfile::tempdir().unwrap();
-        let terminal = dir.path().join("ptyxis");
-        std::fs::write(&terminal, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&terminal, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut path = vec![dir.path().to_path_buf()];
-        path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "gtk_launch_preferences_and_shutdown",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("XDG_CONFIG_HOME", dir.path())
-            .env("PATH", std::env::join_paths(path).unwrap())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
+    let mut conn = Connection::new_with_protocol(Protocol::Rdp);
+    conn.name = "Windows Box".to_string();
+    conn.host = "192.168.50.5".to_string();
+    conn.username = "alice".to_string();
+    conn.advanced_settings.rdp_domain = "CORP".to_string();
+
+    let mut app = MainWindow::new(vec![conn.clone()], AppConfig::default());
+    app.selected_id = Some(conn.id.clone());
+    app.editor = Some(ConnectionEditor::new(conn, String::new()));
+
+    let _ = app.update(Message::Editor(EditorMessage::Connect));
+
+    match &app.modal {
+        Some(ActiveModal::Credentials(prompt)) => {
+            assert_eq!(prompt.username, "alice");
+            assert_eq!(prompt.domain, "CORP");
+            assert!(prompt.is_saved_connection);
+            assert!(!prompt.remember);
+        }
+        other => panic!("Expected Credentials modal, got {:?}", other),
     }
-
-    adw::init().unwrap();
-    let app = adw::Application::builder()
-        .application_id("io.github.dawiisss.ver.SmokeTest")
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
-    let had_window = std::rc::Rc::new(std::cell::Cell::new(false));
-    let activated = had_window.clone();
-    let shutdown = std::rc::Rc::new(std::cell::Cell::new(false));
-    let shutdown_observed = shutdown.clone();
-    app.connect_shutdown(move |_| shutdown_observed.set(true));
-
-    app.connect_activate(move |app| {
-        let conn = Connection {
-            name: "SSH fixture".into(),
-            host: "127.0.0.1".into(),
-            ..Connection::new_with_protocol(ver::Protocol::Ssh)
-        };
-        let window = MainWindow::build_ui(app, vec![conn.clone()], AppConfig::default());
-        window.present();
-        let prefs_button = find_widget(window.upcast_ref(), &|widget| {
-            widget.is::<gtk::Button>()
-                && widget.tooltip_text().as_deref() == Some("Preferences (Ctrl+,)")
-        })
-        .unwrap()
-        .downcast::<gtk::Button>()
-        .unwrap();
-        prefs_button.emit_clicked();
-        let prefs = gtk::Window::list_toplevels()
-            .into_iter()
-            .find_map(|window| window.downcast::<adw::PreferencesWindow>().ok())
-            .unwrap();
-        let theme = find_widget(prefs.upcast_ref(), &|widget| {
-            widget
-                .downcast_ref::<adw::ComboRow>()
-                .is_some_and(|row| row.title() == "Application Theme")
-        })
-        .unwrap()
-        .downcast::<adw::ComboRow>()
-        .unwrap();
-
-        theme.set_selected(1);
-        gio::prelude::ActionGroupExt::activate_action(
-            &window,
-            "launch-connection",
-            Some(&conn.id.to_variant()),
-        );
-        assert!(find_widget(window.upcast_ref(), &|widget| {
-            widget
-                .downcast_ref::<gtk::Button>()
-                .is_some_and(|button| button.label().as_deref() == Some("Disconnect"))
-        })
-        .is_some());
-        let saved = ver::load_config().unwrap();
-        assert_eq!(saved.theme, "dark");
-        assert_eq!(saved.last_connected_id.as_deref(), Some(conn.id.as_str()));
-
-        theme.set_selected(2);
-        prefs.close();
-        let id = conn.id;
-        let app = app.clone();
-        let activated = activated.clone();
-        glib::idle_add_local_once(move || {
-            let saved = ver::load_config().unwrap();
-            assert_eq!(saved.theme, "light");
-            assert_eq!(saved.recent_connection_ids, [id]);
-            activated.set(true);
-            app.quit();
-        });
-    });
-    assert_eq!(app.run_with_args::<&str>(&[]), glib::ExitCode::SUCCESS);
-    assert!(had_window.get());
-    assert!(shutdown.get());
 }

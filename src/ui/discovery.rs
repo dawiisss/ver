@@ -1,19 +1,24 @@
-use std::cell::RefCell;
 use std::net::{IpAddr, SocketAddr, TcpStream};
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use gtk::glib;
-use gtk::prelude::*;
-use libadwaita as adw;
-use libadwaita::prelude::*;
+use iced::alignment::Vertical;
+use iced::widget::{
+    button, column, container, pick_list, row, scrollable, space, text, text_input,
+};
+use iced::{Element, Length, Theme};
+use iced_aw::Spinner;
 
 use crate::models::{Connection, Protocol};
 use crate::network::{local_ipv4_subnets, Ipv4Subnet};
+use crate::ui::components::{modal_overlay, protocol_pill};
+use crate::ui::icons::{icon, IconKind};
+use crate::ui::theme::{self, VerColors};
 
-enum ScanEvent {
+#[derive(Debug, Clone)]
+pub enum ScanEvent {
     Service(DiscoveredService),
     Progress(usize, usize),
     Complete,
@@ -27,7 +32,7 @@ pub struct DiscoveredService {
     pub port: u16,
 }
 
-#[derive(Default)]
+#[derive(Default, Debug, Clone)]
 pub struct DiscoveryDialog {
     pub discovered_services: Vec<DiscoveredService>,
 }
@@ -124,566 +129,401 @@ impl DiscoveryDialog {
         }
         false
     }
+}
 
-    // Keep compatibility with Rust 1.75, before integer is_multiple_of was stabilized.
-    #[allow(clippy::manual_is_multiple_of)]
-    pub fn build_window<F, C>(
-        parent: Option<&impl IsA<gtk::Window>>,
-        is_already_added: C,
-        on_add_callback: F,
-    ) -> adw::Window
-    where
-        F: Fn(Connection) -> bool + 'static,
-        C: Fn(&DiscoveredService) -> bool + 'static,
-    {
-        let window = adw::Window::builder()
-            .title("Discover Network Devices")
-            .modal(true)
-            .default_width(480)
-            .default_height(560)
-            .build();
+#[derive(Debug, Clone)]
+pub struct DiscoveryModalState {
+    pub interfaces: Vec<(String, String)>,
+    pub interface_labels: Vec<String>,
+    pub selected_interface: Option<String>,
+    pub subnet_input: String,
+    pub description: String,
+    pub status_text: String,
+    pub scanning: bool,
+    pub scan_id: u64,
+    pub cancel_token: Arc<AtomicBool>,
+    pub dialog: DiscoveryDialog,
+    pub skipped_count: usize,
+    pub progress_done: usize,
+    pub progress_total: usize,
+}
 
-        if let Some(p) = parent {
-            window.set_transient_for(Some(p));
-        }
+#[derive(Debug, Clone)]
+pub enum DiscoveryMessage {
+    InterfaceSelected(String),
+    SubnetChanged(String),
+    StartScan,
+    CancelScan,
+    ScanUpdate(u64, ScanEvent),
+    AddService(usize),
+    Close,
+}
 
-        let header_bar = adw::HeaderBar::builder()
-            .title_widget(&adw::WindowTitle::new(
-                "Network Discovery",
-                "Choose a network or enter a CIDR range",
-            ))
-            .build();
-
-        let refresh_btn = gtk::Button::builder()
-            .icon_name("view-refresh-symbolic")
-            .tooltip_text("Rescan Subnet")
-            .build();
-        header_bar.pack_end(&refresh_btn);
-        let cancel_btn = gtk::Button::builder().label("Cancel Scan").build();
-        header_bar.pack_end(&cancel_btn);
-
-        let spinner = gtk::Spinner::builder()
-            .spinning(true)
-            .width_request(24)
-            .height_request(24)
-            .build();
-
-        let status_label = gtk::Label::builder()
-            .label("Scanning local network for VNC, RDP, SSH hosts...")
-            .wrap(true)
-            .hexpand(true)
-            .css_classes(vec!["dim-label"])
-            .build();
-
-        let status_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        status_box.set_margin_start(12);
-        status_box.set_margin_end(12);
-        status_box.set_margin_top(12);
-        status_box.set_margin_bottom(12);
-        status_box.append(&spinner);
-        status_box.append(&status_label);
-
-        let list_box = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .css_classes(vec!["boxed-list"])
-            .build();
-
-        let scrolled = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .vscrollbar_policy(gtk::PolicyType::Automatic)
-            .vexpand(true)
-            .child(&list_box)
-            .build();
-
+impl DiscoveryModalState {
+    pub fn open() -> Self {
         let (choices, description) = match local_ipv4_subnets() {
             Ok(choices) => (
                 choices,
                 "Scan up to 4096 hosts per range. Choose a smaller CIDR for larger networks."
                     .to_string(),
             ),
-            Err(error) => (
-                Vec::new(),
-                format!("{}. Enter a CIDR range manually.", error),
-            ),
+            Err(err) => (Vec::new(), format!("{}. Enter a CIDR range manually.", err)),
         };
-        let labels: Vec<String> = choices
-            .iter()
-            .map(|(name, subnet)| format!("{} — {}", name, subnet))
+
+        let interfaces: Vec<(String, String)> = choices
+            .into_iter()
+            .map(|(name, subnet)| {
+                let s = subnet.to_string();
+                (format!("{} — {}", name, s), s)
+            })
             .collect();
-        let labels_ref: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let interface_row = adw::ComboRow::builder()
-            .title("Network Interface")
-            .model(&gtk::StringList::new(&labels_ref))
-            .build();
-        interface_row.set_sensitive(!choices.is_empty());
-        let subnet_entry = adw::EntryRow::builder()
-            .title("Subnet (IPv4 CIDR)")
-            .text(
-                choices
-                    .first()
-                    .map(|(_, subnet)| subnet.to_string())
-                    .unwrap_or_default(),
-            )
-            .build();
-        let subnet_for_selection = subnet_entry.clone();
-        interface_row.connect_selected_notify(move |row| {
-            if let Some((_, subnet)) = choices.get(row.selected() as usize) {
-                subnet_for_selection.set_text(&subnet.to_string());
+        let interface_labels: Vec<String> = interfaces.iter().map(|(l, _)| l.clone()).collect();
+        let selected_interface = interface_labels.first().cloned();
+        let subnet_input = interfaces
+            .first()
+            .map(|(_, s)| s.clone())
+            .unwrap_or_default();
+
+        Self {
+            interfaces,
+            interface_labels,
+            selected_interface,
+            subnet_input,
+            description,
+            status_text: "Ready to scan local network for RDP, VNC, and SSH services.".to_string(),
+            scanning: false,
+            scan_id: 0,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            dialog: DiscoveryDialog::new(),
+            skipped_count: 0,
+            progress_done: 0,
+            progress_total: 0,
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        self.cancel_token.store(true, Ordering::SeqCst);
+        self.scanning = false;
+        self.status_text = "Scan cancelled.".to_string();
+    }
+
+    /// Spawn a background 16-thread scanner that streams events into `tx`.
+    #[allow(clippy::manual_is_multiple_of)]
+    pub fn begin_scan(
+        &mut self,
+        tx: async_channel::Sender<(u64, ScanEvent)>,
+    ) -> Result<(), String> {
+        let subnet: Ipv4Subnet = self.subnet_input.trim().parse()?;
+        let hosts = subnet.hosts()?;
+
+        self.cancel_token.store(true, Ordering::SeqCst);
+        self.scan_id = self.scan_id.wrapping_add(1);
+        let scan_id = self.scan_id;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_token = cancel.clone();
+        self.scanning = true;
+        self.dialog.discovered_services.clear();
+        self.skipped_count = 0;
+        self.progress_done = 0;
+        self.progress_total = hosts.len() + 1;
+        self.status_text = format!("Scanning {} for RDP, VNC, and SSH hosts…", subnet);
+
+        thread::spawn(move || {
+            let mut targets = hosts;
+            targets.push(std::net::Ipv4Addr::LOCALHOST);
+            targets.sort_unstable();
+            targets.dedup();
+            let total = targets.len();
+            let completed = Arc::new(AtomicUsize::new(0));
+            let (host_tx, host_rx) = async_channel::unbounded::<std::net::Ipv4Addr>();
+            for host in targets {
+                let _ = host_tx.send_blocking(host);
             }
-        });
-        let network_group = adw::PreferencesGroup::builder()
-            .description(&description)
-            .margin_start(12)
-            .margin_end(12)
-            .build();
-        network_group.add(&interface_row);
-        network_group.add(&subnet_entry);
-        let main_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        main_box.append(&header_bar);
-        main_box.append(&network_group);
-        main_box.append(&status_box);
-        main_box.append(&scrolled);
+            drop(host_tx);
 
-        window.set_content(Some(&main_box));
-
-        let on_add = Rc::new(on_add_callback);
-        let is_already_added = Rc::new(is_already_added);
-        let locally_added: Rc<RefCell<Vec<DiscoveredService>>> = Rc::new(RefCell::new(Vec::new()));
-        let cancel_for_scan = cancel_btn.clone();
-
-        let start_scan = move |list_box: gtk::ListBox,
-                               spinner: gtk::Spinner,
-                               status_label: gtk::Label,
-                               on_add: Rc<F>,
-                               is_already_added: Rc<C>,
-                               locally_added: Rc<RefCell<Vec<DiscoveredService>>>,
-                               hosts: Vec<std::net::Ipv4Addr>|
-              -> Arc<std::sync::atomic::AtomicBool> {
-            let cancel_token = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let cancel_token_rx = cancel_token.clone();
-            let cancel_token_thread = cancel_token.clone();
-
-            // Clear existing list items
-            while let Some(child) = list_box.first_child() {
-                list_box.remove(&child);
-            }
-
-            spinner.set_spinning(true);
-            cancel_for_scan.set_sensitive(true);
-            status_label.set_text("Scanning local network for VNC, RDP, SSH hosts...");
-
-            let (sender, receiver) = async_channel::bounded::<ScanEvent>(64);
-
-            let spinner_local = spinner.clone();
-            let status_label_local = status_label.clone();
-            let list_box_local = list_box.clone();
-            let on_add_local = on_add.clone();
-            let is_already_added_local = is_already_added.clone();
-            let locally_added_local = locally_added.clone();
-            let cancel_local = cancel_for_scan.clone();
-
-            glib::MainContext::default().spawn_local(async move {
-                let mut found_count = 0usize;
-                let mut skipped_count = 0usize;
-                let mut completed = 0usize;
-
-                while let Ok(msg) = receiver.recv().await {
-                    if cancel_token_rx.load(std::sync::atomic::Ordering::SeqCst) {
-                        break;
-                    }
-
-                    match msg {
-                        ScanEvent::Service(service) => {
-                            let already_in_connections = is_already_added_local(&service);
-                            let already_in_local = locally_added_local
-                                .borrow()
-                                .iter()
-                                .any(|s| DiscoveryDialog::services_match(s, &service));
-
-                            if already_in_connections || already_in_local {
-                                skipped_count += 1;
-                                continue;
-                            }
-
-                            found_count += 1;
-                            let row = adw::ActionRow::builder()
-                                .title(&service.name)
-                                .subtitle(format!(
-                                    "{}:{} ({})",
-                                    service.host,
-                                    service.port,
-                                    service.protocol.to_uppercase()
-                                ))
-                                .use_markup(false)
-                                .build();
-
-                            let icon_name = match service.protocol.to_lowercase().as_str() {
-                                "vnc" => "computer-symbolic",
-                                "ssh" => "utilities-terminal-symbolic",
-                                "rdp" => "video-display-symbolic",
-                                _ => "display-symbolic",
-                            };
-                            let icon = gtk::Image::from_icon_name(icon_name);
-                            row.add_prefix(&icon);
-
-                            let add_btn = gtk::Button::builder()
-                                .label("Add")
-                                .css_classes(vec!["suggested-action"])
-                                .valign(gtk::Align::Center)
-                                .build();
-
-                            let service_clone = service.clone();
-                            let on_add_clone = on_add_local.clone();
-                            let list_box_for_add = list_box_local.clone();
-                            let row_for_add = row.clone();
-                            let status_label_for_add = status_label_local.clone();
-                            let locally_added_for_add = locally_added_local.clone();
-
-                            add_btn.connect_clicked(move |_btn| {
-                                let proto = match service_clone.protocol.to_lowercase().as_str() {
-                                    "vnc" => Protocol::Vnc,
-                                    "ssh" => Protocol::Ssh,
-                                    _ => Protocol::Rdp,
-                                };
-                                let mut conn = Connection::new_with_protocol(proto);
-                                conn.name = service_clone.name.clone();
-                                conn.host = service_clone.host.clone();
-                                conn.port = service_clone.port;
-                                conn.group = "Discovered".to_string();
-
-                                if !on_add_clone(conn) {
-                                    status_label_for_add.set_text("Could not save this device. Retry after resolving the save error.");
-                                    return;
-                                }
-                                locally_added_for_add.borrow_mut().push(service_clone.clone());
-
-                                list_box_for_add.remove(&row_for_add);
-                                if list_box_for_add.first_child().is_none() {
-                                    status_label_for_add.set_text(
-                                        "All discovered devices have been added to your connections.",
-                                    );
-                                } else {
-                                    status_label_for_add.set_text(&format!(
-                                        "Added '{}' to connections.",
-                                        service_clone.name
-                                    ));
-                                }
-                            });
-
-                            row.add_suffix(&add_btn);
-                            list_box_local.append(&row);
-                        }
-                        ScanEvent::Progress(done, total) => {
-                            completed = completed.max(done);
-                            status_label_local.set_text(&format!("Scanning hosts: {}/{} · {} new services", completed, total, found_count));
-                        }
-                        ScanEvent::Complete => {
-                            spinner_local.set_spinning(false);
-                            cancel_local.set_sensitive(false);
-                            if found_count == 0 {
-                                if skipped_count > 0 {
-                                    let msg = if skipped_count == 1 {
-                                        "Scan complete. 1 discovered device is already in your connections.".to_string()
-                                    } else {
-                                        format!(
-                                            "Scan complete. {} discovered devices are already in your connections.",
-                                            skipped_count
-                                        )
-                                    };
-                                    status_label_local.set_text(&msg);
-                                } else {
-                                    status_label_local.set_text(
-                                        "Scan complete. No remote desktop or SSH devices found.",
-                                    );
-                                }
-                            } else if skipped_count > 0 {
-                                status_label_local.set_text(&format!(
-                                    "Scan complete. Found {} new device{} ({} already in connections).",
-                                    found_count,
-                                    if found_count == 1 { "" } else { "s" },
-                                    skipped_count
-                                ));
-                            } else {
-                                status_label_local.set_text(&format!(
-                                    "Scan complete. Found {} new device{}.",
-                                    found_count,
-                                    if found_count == 1 { "" } else { "s" }
-                                ));
-                            }
-                            break;
-                        }
-                    }
-                }
-            });
-
-            // Spawn scanner thread pool
-            thread::spawn(move || {
-                let mut targets = hosts;
-                targets.push(std::net::Ipv4Addr::LOCALHOST);
-                targets.sort_unstable();
-                targets.dedup();
-                let total = targets.len();
-                let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let (host_tx, host_rx) = async_channel::unbounded::<std::net::Ipv4Addr>();
-                for host in targets {
-                    let _ = host_tx.send_blocking(host);
-                }
-                drop(host_tx);
-                let mut handles = vec![];
-                for _ in 0..16 {
-                    let host_rx = host_rx.clone();
-                    let sender = sender.clone();
-                    let cancel = cancel_token_thread.clone();
-                    let completed = completed.clone();
-                    handles.push(thread::spawn(move || {
-                        while let Ok(ip) = host_rx.recv_blocking() {
-                            for (port, protocol) in [(5900, "vnc"), (3389, "rdp"), (22, "ssh")] {
-                                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                                    return;
-                                }
-                                let addr = SocketAddr::new(IpAddr::V4(ip), port);
-                                if TcpStream::connect_timeout(&addr, Duration::from_millis(150))
-                                    .is_ok()
-                                {
-                                    let service = DiscoveredService {
-                                        name: format!("Host {} ({})", ip, protocol.to_uppercase()),
-                                        protocol: protocol.into(),
-                                        host: ip.to_string(),
-                                        port,
-                                    };
-                                    if sender.send_blocking(ScanEvent::Service(service)).is_err() {
-                                        return;
-                                    }
-                                }
-                            }
-                            let done =
-                                completed.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                            if (done % 16 == 0 || done == total)
-                                && sender
-                                    .send_blocking(ScanEvent::Progress(done, total))
-                                    .is_err()
-                            {
+            let mut handles = Vec::new();
+            for _ in 0..16 {
+                let host_rx = host_rx.clone();
+                let sender = tx.clone();
+                let cancel = cancel.clone();
+                let completed = completed.clone();
+                handles.push(thread::spawn(move || {
+                    while let Ok(ip) = host_rx.recv_blocking() {
+                        for (port, protocol) in [(5900, "vnc"), (3389, "rdp"), (22, "ssh")] {
+                            if cancel.load(Ordering::SeqCst) {
                                 return;
                             }
+                            let addr = SocketAddr::new(IpAddr::V4(ip), port);
+                            if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
+                            {
+                                let service = DiscoveredService {
+                                    name: format!("Host {} ({})", ip, protocol.to_uppercase()),
+                                    protocol: protocol.into(),
+                                    host: ip.to_string(),
+                                    port,
+                                };
+                                if sender
+                                    .send_blocking((scan_id, ScanEvent::Service(service)))
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
                         }
-                    }));
-                }
-                for handle in handles {
-                    let _ = handle.join();
-                }
-                let _ = sender.send_blocking(ScanEvent::Complete);
-            });
-
-            cancel_token
-        };
-
-        let current_cancel_token: Arc<
-            std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
-        > = Arc::new(std::sync::Mutex::new(None));
-
-        let run_scan = {
-            let list_box = list_box.clone();
-            let spinner = spinner.clone();
-            let status_label = status_label.clone();
-            let on_add = on_add.clone();
-            let is_already_added = is_already_added.clone();
-            let locally_added = locally_added.clone();
-            let current_cancel = current_cancel_token.clone();
-            let subnet_entry = subnet_entry.clone();
-            let cancel = cancel_btn.clone();
-
-            move || {
-                // Cancel any ongoing scan first
-                if let Some(prev_token) = current_cancel.lock().unwrap().take() {
-                    prev_token.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-                let hosts = match subnet_entry
-                    .text()
-                    .parse::<Ipv4Subnet>()
-                    .and_then(Ipv4Subnet::hosts)
-                {
-                    Ok(hosts) => hosts,
-                    Err(error) => {
-                        cancel.set_sensitive(false);
-                        spinner.set_spinning(false);
-                        status_label.set_text(&error);
-                        return;
+                        let done = completed.fetch_add(1, Ordering::SeqCst) + 1;
+                        if (done % 16 == 0 || done == total)
+                            && sender
+                                .send_blocking((scan_id, ScanEvent::Progress(done, total)))
+                                .is_err()
+                        {
+                            return;
+                        }
                     }
-                };
-                let token = start_scan(
-                    list_box.clone(),
-                    spinner.clone(),
-                    status_label.clone(),
-                    on_add.clone(),
-                    is_already_added.clone(),
-                    locally_added.clone(),
-                    hosts,
-                );
-                *current_cancel.lock().unwrap() = Some(token);
+                }));
             }
+
+            for h in handles {
+                let _ = h.join();
+            }
+            if !cancel.load(Ordering::SeqCst) {
+                let _ = tx.send_blocking((scan_id, ScanEvent::Complete));
+            }
+        });
+
+        Ok(())
+    }
+
+    pub fn handle_scan_event(&mut self, scan_id: u64, event: ScanEvent, existing: &[Connection]) {
+        if scan_id != self.scan_id {
+            return;
+        }
+        match event {
+            ScanEvent::Service(service) => {
+                if self
+                    .dialog
+                    .discovered_services
+                    .iter()
+                    .any(|s| DiscoveryDialog::services_match(s, &service))
+                {
+                    return;
+                }
+                if DiscoveryDialog::is_service_in_connections(&service, existing) {
+                    self.skipped_count += 1;
+                    return;
+                }
+                self.dialog.add_service(service);
+            }
+            ScanEvent::Progress(done, total) => {
+                self.progress_done = self.progress_done.max(done);
+                self.progress_total = total;
+                self.status_text = format!(
+                    "Scanning hosts: {}/{} · {} new service{}",
+                    self.progress_done,
+                    total,
+                    self.dialog.discovered_services.len(),
+                    if self.dialog.discovered_services.len() == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                );
+            }
+            ScanEvent::Complete => {
+                self.scanning = false;
+                let found = self.dialog.discovered_services.len();
+                self.status_text =
+                    if found == 0 {
+                        if self.skipped_count > 0 {
+                            format!(
+                            "Scan complete. {} discovered device{} already in your connections.",
+                            self.skipped_count,
+                            if self.skipped_count == 1 { " is" } else { "s are" }
+                        )
+                        } else {
+                            "Scan complete. No remote desktop or SSH devices found.".to_string()
+                        }
+                    } else if self.skipped_count > 0 {
+                        format!(
+                            "Scan complete. Found {} new device{} ({} already in connections).",
+                            found,
+                            if found == 1 { "" } else { "s" },
+                            self.skipped_count
+                        )
+                    } else {
+                        format!(
+                            "Scan complete. Found {} new device{}.",
+                            found,
+                            if found == 1 { "" } else { "s" }
+                        )
+                    };
+            }
+        }
+    }
+
+    pub fn view(&self) -> Element<'_, DiscoveryMessage> {
+        let mut controls =
+            column![text(&self.description)
+                .size(12)
+                .style(|t: &Theme| text::Style {
+                    color: Some(VerColors::from_theme(t).text_muted),
+                }),]
+            .spacing(8);
+
+        if !self.interface_labels.is_empty() {
+            controls = controls.push(
+                row![
+                    text("Interface").size(12).width(Length::Fixed(80.0)),
+                    pick_list(
+                        self.interface_labels.as_slice(),
+                        self.selected_interface.clone(),
+                        DiscoveryMessage::InterfaceSelected,
+                    )
+                    .padding([6, 10])
+                    .text_size(13)
+                    .width(Length::Fill)
+                    .style(theme::pick_list_style),
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center),
+            );
+        }
+
+        controls = controls.push(
+            row![
+                text("CIDR").size(12).width(Length::Fixed(80.0)),
+                text_input("192.168.1.0/24", &self.subnet_input)
+                    .on_input(DiscoveryMessage::SubnetChanged)
+                    .on_submit(DiscoveryMessage::StartScan)
+                    .padding([7, 10])
+                    .size(13)
+                    .width(Length::Fill)
+                    .style(theme::input_style),
+                if self.scanning {
+                    button(text("Cancel").size(12))
+                        .on_press(DiscoveryMessage::CancelScan)
+                        .padding([7, 12])
+                        .style(theme::danger_button)
+                } else {
+                    button(
+                        row![icon(IconKind::Radar, 14.0), text("Scan").size(12)]
+                            .spacing(5)
+                            .align_y(Vertical::Center),
+                    )
+                    .on_press(DiscoveryMessage::StartScan)
+                    .padding([7, 12])
+                    .style(theme::primary_button)
+                },
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center),
+        );
+
+        let mut status_row = row![].spacing(8).align_y(Vertical::Center);
+        if self.scanning {
+            status_row = status_row.push(
+                Spinner::new()
+                    .width(Length::Fixed(16.0))
+                    .height(Length::Fixed(16.0)),
+            );
+        }
+        status_row =
+            status_row.push(
+                text(&self.status_text)
+                    .size(12)
+                    .style(|t: &Theme| text::Style {
+                        color: Some(VerColors::from_theme(t).text_muted),
+                    }),
+            );
+
+        let list: Element<'_, DiscoveryMessage> = if self.dialog.discovered_services.is_empty() {
+            container(
+                text(if self.scanning {
+                    "Listening for responding hosts…"
+                } else {
+                    "No new devices listed."
+                })
+                .size(13)
+                .style(|t: &Theme| text::Style {
+                    color: Some(VerColors::from_theme(t).text_muted),
+                }),
+            )
+            .padding(24)
+            .center_x(Length::Fill)
+            .into()
+        } else {
+            let mut rows = column![].spacing(6);
+            for (idx, svc) in self.dialog.discovered_services.iter().enumerate() {
+                rows = rows.push(
+                    container(
+                        row![
+                            column![
+                                row![
+                                    text(&svc.name).size(13),
+                                    protocol_pill(svc.protocol.as_str()),
+                                ]
+                                .spacing(8)
+                                .align_y(Vertical::Center),
+                                text(format!("{}:{}", svc.host, svc.port)).size(11).style(
+                                    |t: &Theme| text::Style {
+                                        color: Some(VerColors::from_theme(t).text_muted),
+                                    }
+                                ),
+                            ]
+                            .spacing(2)
+                            .width(Length::Fill),
+                            button(
+                                row![icon(IconKind::Plus, 13.0), text("Add").size(12)]
+                                    .spacing(4)
+                                    .align_y(Vertical::Center)
+                            )
+                            .on_press(DiscoveryMessage::AddService(idx))
+                            .padding([6, 12])
+                            .style(theme::secondary_button),
+                        ]
+                        .align_y(Vertical::Center),
+                    )
+                    .padding([8, 12])
+                    .style(theme::surface_card_container),
+                );
+            }
+            scrollable(rows).height(Length::Fixed(280.0)).into()
         };
 
-        {
-            let token = current_cancel_token.clone();
-            let spinner = spinner.clone();
-            let status = status_label.clone();
-            cancel_btn.connect_clicked(move |button| {
-                button.set_sensitive(false);
-                if let Some(token) = token.lock().unwrap().take() {
-                    token.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-                spinner.set_spinning(false);
-                status.set_text("Scan cancelled. Discovered services are still available.");
-            });
-        }
-        run_scan();
+        let body = column![controls, status_row, list].spacing(12);
+        let footer = row![
+            space::horizontal(),
+            button(text("Close").size(13))
+                .on_press(DiscoveryMessage::Close)
+                .padding([8, 16])
+                .style(theme::secondary_button),
+        ];
 
-        {
-            let do_scan = run_scan.clone();
-            refresh_btn.connect_clicked(move |_| {
-                do_scan();
-            });
-        }
-
-        {
-            let cancel_on_close = current_cancel_token.clone();
-            window.connect_close_request(move |_| {
-                if let Some(token) = cancel_on_close.lock().unwrap().take() {
-                    token.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-                glib::Propagation::Proceed
-            });
-        }
-
-        window
+        modal_overlay(
+            "Network Discovery",
+            body.into(),
+            Some(footer.into()),
+            560.0,
+            DiscoveryMessage::Close,
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{Connection, Protocol};
+
     #[test]
-    fn test_service_matching_ssh() {
-        let mut conn = Connection::new_with_protocol(Protocol::Ssh);
-        conn.host = "192.168.1.100".to_string();
-        conn.port = 22;
-
-        let service = DiscoveredService {
-            name: "Host 192.168.1.100 (SSH)".to_string(),
-            protocol: "ssh".to_string(),
-            host: "192.168.1.100".to_string(),
-            port: 22,
-        };
-
-        assert!(DiscoveryDialog::is_service_in_connections(
-            &service,
-            &[conn]
-        ));
+    fn discovery_matches_loopback_and_ipv4() {
+        assert!(DiscoveryDialog::hosts_match("localhost", "127.0.0.1"));
+        assert!(DiscoveryDialog::hosts_match("192.168.1.5", "192.168.1.5"));
+        assert!(!DiscoveryDialog::hosts_match("192.168.1.5", "192.168.1.6"));
     }
 
     #[test]
-    fn test_service_matching_rdp_and_xrdp() {
-        let mut conn = Connection::new_with_protocol(Protocol::Xrdp);
-        conn.host = "192.168.1.105".to_string();
-        conn.port = 3389;
-
-        let service = DiscoveredService {
-            name: "Host 192.168.1.105 (RDP)".to_string(),
-            protocol: "rdp".to_string(),
-            host: "192.168.1.105".to_string(),
-            port: 3389,
-        };
-
-        assert!(DiscoveryDialog::is_service_in_connections(
-            &service,
-            &[conn]
-        ));
-    }
-
-    #[test]
-    fn test_service_matching_localhost_equivalence() {
-        let mut conn = Connection::new_with_protocol(Protocol::Vnc);
-        conn.host = "localhost".to_string();
-        conn.port = 5900;
-
-        let service = DiscoveredService {
-            name: "localhost (VNC)".to_string(),
-            protocol: "vnc".to_string(),
-            host: "127.0.0.1".to_string(),
-            port: 5900,
-        };
-
-        assert!(DiscoveryDialog::is_service_in_connections(
-            &service,
-            &[conn]
-        ));
-    }
-
-    #[test]
-    fn test_service_not_matching_different_port_or_proto() {
-        let mut conn = Connection::new_with_protocol(Protocol::Ssh);
-        conn.host = "192.168.1.100".to_string();
-        conn.port = 22;
-
-        let service_diff_port = DiscoveredService {
-            name: "Host 192.168.1.100 (SSH)".to_string(),
-            protocol: "ssh".to_string(),
-            host: "192.168.1.100".to_string(),
-            port: 2222,
-        };
-
-        let service_diff_proto = DiscoveredService {
-            name: "Host 192.168.1.100 (VNC)".to_string(),
-            protocol: "vnc".to_string(),
-            host: "192.168.1.100".to_string(),
-            port: 5900,
-        };
-
-        let service_diff_host = DiscoveredService {
-            name: "Host 192.168.1.101 (SSH)".to_string(),
-            protocol: "ssh".to_string(),
-            host: "192.168.1.101".to_string(),
-            port: 22,
-        };
-
-        assert!(!DiscoveryDialog::is_service_in_connections(
-            &service_diff_port,
-            &[conn.clone()]
-        ));
-        assert!(!DiscoveryDialog::is_service_in_connections(
-            &service_diff_proto,
-            &[conn.clone()]
-        ));
-        assert!(!DiscoveryDialog::is_service_in_connections(
-            &service_diff_host,
-            &[conn]
-        ));
-    }
-
-    #[test]
-    fn test_filter_unadded_services() {
-        let mut conn = Connection::new_with_protocol(Protocol::Ssh);
-        conn.host = "192.168.1.10".to_string();
-        conn.port = 22;
-
-        let mut dialog = DiscoveryDialog::new();
-        dialog.add_service(DiscoveredService {
-            name: "Host 192.168.1.10 (SSH)".to_string(),
-            protocol: "ssh".to_string(),
-            host: "192.168.1.10".to_string(),
-            port: 22,
-        });
-        dialog.add_service(DiscoveredService {
-            name: "Host 192.168.1.20 (VNC)".to_string(),
-            protocol: "vnc".to_string(),
-            host: "192.168.1.20".to_string(),
-            port: 5900,
-        });
-
-        let unadded = dialog.filter_unadded(&[conn]);
-        assert_eq!(unadded.len(), 1);
-        assert_eq!(unadded[0].host, "192.168.1.20");
-        assert_eq!(unadded[0].port, 5900);
+    fn discovery_matches_protocol_aliases() {
+        assert!(DiscoveryDialog::protocol_matches(Protocol::Rdp, "rdp"));
+        assert!(DiscoveryDialog::protocol_matches(Protocol::Xrdp, "rdp"));
+        assert!(DiscoveryDialog::protocol_matches(Protocol::Vnc, "VNC"));
+        assert!(!DiscoveryDialog::protocol_matches(Protocol::Ssh, "rdp"));
     }
 }

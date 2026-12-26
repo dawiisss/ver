@@ -28,8 +28,8 @@ Section: utils
 Priority: optional
 Architecture: amd64
 Maintainer: VER Team
-Depends: libgtk-4-1, libadwaita-1-0
-Description: Very Easy Remote Manager - A GTK4 Connection Manager
+Depends: libfontconfig1, libxkbcommon0
+Description: Very Easy Remote Manager - A Rust & Iced Connection Manager
 CTRL_EOF
 
 dpkg-deb --build "$PACKAGE_NAME" "${PACKAGE_NAME}.deb"

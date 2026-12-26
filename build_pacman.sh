@@ -28,15 +28,15 @@ cat << EOF > "$PKG_DIR/.PKGINFO"
 pkgname = ver
 pkgbase = ver
 pkgver = ${VERSION}-1
-pkgdesc = Very Easy Remote Manager - A GTK4 Connection Manager
+pkgdesc = Very Easy Remote Manager - A Rust & Iced Connection Manager
 url = https://github.com/dawiisss/ver
 builddate = $BUILD_DATE
 packager = VER Team
 size = $SIZE
 arch = x86_64
 license = MIT
-depend = gtk4
-depend = libadwaita
+depend = fontconfig
+depend = libxkbcommon
 EOF
 
 cat << EOF > "$PKG_DIR/.BUILDINFO"

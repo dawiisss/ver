@@ -1,419 +1,307 @@
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::path::PathBuf;
 
-use gtk::prelude::*;
-use libadwaita as adw;
-use libadwaita::prelude::*;
+use iced::alignment::Vertical;
+use iced::widget::{button, column, container, pick_list, row, scrollable, space, text};
+use iced::{Element, Length, Theme};
 
 use crate::importers::{
     import_connections_json, import_rdp_file, import_remmina_file, import_ssh_config_file,
     scan_remmina_profiles, ImportConflictStrategy,
 };
 use crate::models::Connection;
+use crate::ui::components::{info_banner, modal_overlay, protocol_pill};
+use crate::ui::icons::{icon, IconKind};
+use crate::ui::theme::{self, VerColors};
 
-#[derive(Clone)]
-struct ImportCandidate {
-    pub connection: Connection,
-    pub source_desc: String,
-    pub selected: Rc<RefCell<bool>>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictChoice {
+    Skip,
+    Overwrite,
+    Rename,
 }
 
-pub struct ImportDialog;
+impl ConflictChoice {
+    pub const ALL: &'static [Self] = &[Self::Skip, Self::Overwrite, Self::Rename];
+
+    pub fn to_strategy(self) -> ImportConflictStrategy {
+        match self {
+            Self::Skip => ImportConflictStrategy::SkipDuplicates,
+            Self::Overwrite => ImportConflictStrategy::Overwrite,
+            Self::Rename => ImportConflictStrategy::RenameWithSuffix,
+        }
+    }
+}
+
+impl std::fmt::Display for ConflictChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Skip => write!(f, "Skip duplicates"),
+            Self::Overwrite => write!(f, "Overwrite existing"),
+            Self::Rename => write!(f, "Rename imported"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportDialog {
+    pub staged: Vec<Connection>,
+    pub conflict: ConflictChoice,
+    pub status: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ImportMessage {
+    ScanRemmina,
+    ScanSshConfig,
+    BrowseFile,
+    FilesPicked(Vec<PathBuf>),
+    ConflictChanged(ConflictChoice),
+    ClearStaged,
+    CommitImport,
+    Close,
+}
+
+impl Default for ImportDialog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl ImportDialog {
-    pub fn show<FImport>(parent: &impl IsA<gtk::Window>, on_import: FImport)
-    where
-        FImport: Fn(Vec<Connection>, ImportConflictStrategy) -> Result<(), String> + 'static,
-    {
-        let window = adw::Window::builder()
-            .transient_for(parent)
-            .modal(true)
-            .title("Import Connections")
-            .default_width(580)
-            .default_height(600)
-            .build();
+    pub fn new() -> Self {
+        Self {
+            staged: Vec::new(),
+            conflict: ConflictChoice::Skip,
+            status: None,
+            error: None,
+        }
+    }
 
-        let header_bar = adw::HeaderBar::new();
-        let title = adw::WindowTitle::new(
-            "Import Connections",
-            "Migrate from Remmina, SSH, RDP, or JSON",
-        );
-        header_bar.set_title_widget(Some(&title));
-
-        let toolbar_view = adw::ToolbarView::new();
-        toolbar_view.add_top_bar(&header_bar);
-        let banner = adw::Banner::builder().revealed(false).build();
-        toolbar_view.add_top_bar(&banner);
-
-        let content_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        content_box.set_margin_top(16);
-        content_box.set_margin_bottom(16);
-        content_box.set_margin_start(16);
-        content_box.set_margin_end(16);
-
-        // Source Selection Group
-        let source_group = adw::PreferencesGroup::builder()
-            .title("Import Source")
-            .build();
-
-        let source_types = gtk::StringList::new(&[
-            "Remmina Profiles (~/.local/share/remmina)",
-            "OpenSSH Config (~/.ssh/config)",
-            "Microsoft RDP File (.rdp)",
-            "VER JSON Backup (.json)",
-        ]);
-
-        let source_combo = adw::ComboRow::builder()
-            .title("Format")
-            .model(&source_types)
-            .build();
-        source_group.add(&source_combo);
-
-        // Action button row for scanning / file choosing
-        let action_row = adw::ActionRow::builder()
-            .title("Source Location")
-            .subtitle("Select a file or auto-scan default paths")
-            .build();
-
-        let scan_btn = gtk::Button::builder()
-            .label("Auto-Scan Defaults")
-            .css_classes(vec!["pill"])
-            .valign(gtk::Align::Center)
-            .build();
-
-        let browse_btn = gtk::Button::builder()
-            .label("Browse File...")
-            .css_classes(vec!["pill"])
-            .valign(gtk::Align::Center)
-            .build();
-
-        action_row.add_suffix(&scan_btn);
-        action_row.add_suffix(&browse_btn);
-        source_group.add(&action_row);
-
-        // Conflict Strategy Group
-        let conflict_group = adw::PreferencesGroup::builder()
-            .title("Conflict Handling")
-            .build();
-
-        let strategy_list = gtk::StringList::new(&[
-            "Skip Duplicates (Keep Existing)",
-            "Overwrite Existing Connections",
-            "Keep Both (Append '(Imported)' suffix)",
-        ]);
-
-        let strategy_combo = adw::ComboRow::builder()
-            .title("If Connection Already Exists")
-            .model(&strategy_list)
-            .build();
-        conflict_group.add(&strategy_combo);
-
-        // Candidates Preview Group
-        let preview_group = adw::PreferencesGroup::builder()
-            .title("Found Connections")
-            .description("Select which connections to import into VER")
-            .build();
-
-        let candidates_box = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .css_classes(vec!["boxed-list"])
-            .build();
-
-        let candidates: Rc<RefCell<Vec<ImportCandidate>>> = Rc::new(RefCell::new(Vec::new()));
-
-        let select_all_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let select_all_btn = gtk::Button::builder()
-            .label("Select All")
-            .css_classes(vec!["flat"])
-            .build();
-        let deselect_all_btn = gtk::Button::builder()
-            .label("Deselect All")
-            .css_classes(vec!["flat"])
-            .build();
-        select_all_box.append(&select_all_btn);
-        select_all_box.append(&deselect_all_btn);
-        select_all_box.set_visible(false);
-
-        preview_group.add(&select_all_box);
-        preview_group.add(&candidates_box);
-
-        // Bottom Action Buttons
-        let bottom_box = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        bottom_box.set_halign(gtk::Align::End);
-        bottom_box.set_margin_top(8);
-
-        let cancel_btn = gtk::Button::builder().label("Cancel").build();
-        let import_btn = gtk::Button::builder()
-            .label("Import (0)")
-            .css_classes(vec!["suggested-action", "pill"])
-            .sensitive(false)
-            .build();
-
-        bottom_box.append(&cancel_btn);
-        bottom_box.append(&import_btn);
-
-        content_box.append(&source_group);
-        content_box.append(&conflict_group);
-        content_box.append(&preview_group);
-        content_box.append(&bottom_box);
-
-        let clamp = adw::Clamp::builder()
-            .maximum_size(600)
-            .child(&content_box)
-            .build();
-
-        let scrolled = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .vscrollbar_policy(gtk::PolicyType::Automatic)
-            .child(&clamp)
-            .build();
-
-        toolbar_view.set_content(Some(&scrolled));
-        window.set_content(Some(&toolbar_view));
-
-        // State update helper
-        let refresh_list = {
-            let candidates = candidates.clone();
-            let candidates_box = candidates_box.clone();
-            let select_all_box = select_all_box.clone();
-            let import_btn = import_btn.clone();
-
-            move || {
-                while let Some(child) = candidates_box.first_child() {
-                    candidates_box.remove(&child);
+    pub fn scan_remmina(&mut self) {
+        self.error = None;
+        let results = scan_remmina_profiles();
+        let mut added = 0;
+        let mut errs = 0;
+        for (_, res) in results {
+            match res {
+                Ok(conn) => {
+                    self.staged.push(conn);
+                    added += 1;
                 }
-
-                let items = candidates.borrow();
-                if items.is_empty() {
-                    select_all_box.set_visible(false);
-                    import_btn.set_sensitive(false);
-                    import_btn.set_label("Import (0)");
-                    return;
-                }
-
-                select_all_box.set_visible(true);
-                let mut selected_count = 0;
-
-                for cand in items.iter() {
-                    let is_sel = *cand.selected.borrow();
-                    if is_sel {
-                        selected_count += 1;
-                    }
-
-                    let row = adw::ActionRow::builder()
-                        .title(&cand.connection.name)
-                        .subtitle(format!(
-                            "{} | {}:{} ({})",
-                            cand.connection.protocol.as_str(),
-                            cand.connection.host,
-                            cand.connection.port,
-                            cand.source_desc
-                        ))
-                        .use_markup(false)
-                        .build();
-
-                    let check = gtk::CheckButton::builder()
-                        .active(is_sel)
-                        .valign(gtk::Align::Center)
-                        .build();
-
-                    let selected_rc = cand.selected.clone();
-                    let import_btn_clone = import_btn.clone();
-                    let candidates_clone = candidates.clone();
-                    check.connect_toggled(move |btn| {
-                        *selected_rc.borrow_mut() = btn.is_active();
-                        let count = candidates_clone
-                            .borrow()
-                            .iter()
-                            .filter(|c| *c.selected.borrow())
-                            .count();
-                        import_btn_clone.set_label(&format!("Import ({})", count));
-                        import_btn_clone.set_sensitive(count > 0);
-                    });
-
-                    row.add_prefix(&check);
-                    candidates_box.append(&row);
-                }
-
-                import_btn.set_label(&format!("Import ({})", selected_count));
-                import_btn.set_sensitive(selected_count > 0);
+                Err(_) => errs += 1,
             }
-        };
-
-        // Auto-Scan handler
-        let candidates_scan = candidates.clone();
-        let refresh_scan = refresh_list.clone();
-        let source_combo_scan = source_combo.clone();
-        scan_btn.connect_clicked(move |_| {
-            let selected_type = source_combo_scan.selected();
-            let mut found: Vec<ImportCandidate> = Vec::new();
-
-            match selected_type {
-                0 => {
-                    // Remmina
-                    for (path, res) in scan_remmina_profiles() {
-                        if let Ok(conn) = res {
-                            let desc = path
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("Remmina")
-                                .to_string();
-                            found.push(ImportCandidate {
-                                connection: conn,
-                                source_desc: desc,
-                                selected: Rc::new(RefCell::new(true)),
-                            });
-                        }
-                    }
-                }
-                1 => {
-                    // SSH Config
-                    if let Some(home) = dirs::home_dir() {
-                        let ssh_cfg = home.join(".ssh").join("config");
-                        if ssh_cfg.exists() {
-                            if let Ok(conns) = import_ssh_config_file(&ssh_cfg) {
-                                for conn in conns {
-                                    found.push(ImportCandidate {
-                                        connection: conn,
-                                        source_desc: "~/.ssh/config".to_string(),
-                                        selected: Rc::new(RefCell::new(true)),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-
-            *candidates_scan.borrow_mut() = found;
-            refresh_scan();
+        }
+        self.status = Some(if added == 0 && errs == 0 {
+            "No Remmina profiles found in ~/.local/share/remmina.".to_string()
+        } else {
+            format!("Loaded {} Remmina profile(s) ({} skipped).", added, errs)
         });
+    }
 
-        // Browse File handler
-        let candidates_browse = candidates.clone();
-        let refresh_browse = refresh_list.clone();
-        let source_combo_browse = source_combo.clone();
-        let window_browse = window.clone();
-        let banner_browse = banner.clone();
-        browse_btn.connect_clicked(move |_| {
-            let dialog = gtk::FileChooserNative::new(
-                Some("Select Configuration File to Import"),
-                Some(&window_browse),
-                gtk::FileChooserAction::Open,
-                Some("Open"),
-                Some("Cancel"),
+    pub fn scan_ssh_config(&mut self) {
+        self.error = None;
+        let Some(home) = dirs::home_dir() else {
+            self.error = Some("Could not determine home directory".to_string());
+            return;
+        };
+        let path = home.join(".ssh").join("config");
+        if !path.exists() {
+            self.status = Some("No ~/.ssh/config file found.".to_string());
+            return;
+        }
+        match import_ssh_config_file(&path) {
+            Ok(conns) => {
+                let count = conns.len();
+                self.staged.extend(conns);
+                self.status = Some(format!("Loaded {} host(s) from ~/.ssh/config.", count));
+            }
+            Err(err) => self.error = Some(format!("Failed to parse ~/.ssh/config: {}", err)),
+        }
+    }
+
+    pub fn load_files(&mut self, paths: Vec<PathBuf>) {
+        self.error = None;
+        let mut loaded = 0;
+        let mut last_err = None;
+        for path in paths {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let res: Result<Vec<Connection>, String> = match ext.as_str() {
+                "json" => std::fs::read_to_string(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| import_connections_json(&s).map_err(|e| e.to_string())),
+                "rdp" => import_rdp_file(&path)
+                    .map(|c| vec![c])
+                    .map_err(|e| e.to_string()),
+                "remmina" => import_remmina_file(&path)
+                    .map(|c| vec![c])
+                    .map_err(|e| e.to_string()),
+                _ => import_ssh_config_file(&path).map_err(|e| e.to_string()),
+            };
+            match res {
+                Ok(conns) => {
+                    loaded += conns.len();
+                    self.staged.extend(conns);
+                }
+                Err(e) => last_err = Some(format!("{}: {}", path.display(), e)),
+            }
+        }
+        if loaded > 0 {
+            self.status = Some(format!("Loaded {} connection(s) from file(s).", loaded));
+        }
+        if let Some(err) = last_err {
+            self.error = Some(err);
+        }
+    }
+
+    pub fn view(&self) -> Element<'_, ImportMessage> {
+        let mut sources = row![].spacing(8);
+
+        #[cfg(not(windows))]
+        {
+            sources = sources.push(
+                button(text("Scan Remmina").size(12))
+                    .on_press(ImportMessage::ScanRemmina)
+                    .padding([7, 12])
+                    .style(theme::secondary_button),
+            );
+        }
+
+        let ssh_btn_label = if cfg!(windows) {
+            "Scan %USERPROFILE%\\.ssh\\config"
+        } else {
+            "Scan ~/.ssh/config"
+        };
+        sources = sources
+            .push(
+                button(text(ssh_btn_label).size(12))
+                    .on_press(ImportMessage::ScanSshConfig)
+                    .padding([7, 12])
+                    .style(theme::secondary_button),
+            )
+            .push(
+                button(
+                    row![icon(IconKind::Folder, 13.0), text("Browse Files…").size(12)]
+                        .spacing(5)
+                        .align_y(Vertical::Center),
+                )
+                .on_press(ImportMessage::BrowseFile)
+                .padding([7, 12])
+                .style(theme::secondary_button),
             );
 
-            let candidates_inner = candidates_browse.clone();
-            let refresh_inner = refresh_browse.clone();
-            let source_idx = source_combo_browse.selected();
-            let banner_inner = banner_browse.clone();
-
-            dialog.connect_response(move |d, response| {
-                if response == gtk::ResponseType::Accept {
-                    if let Some(file) = d.file() {
-                        if let Some(path) = file.path() {
-                            let result = match source_idx {
-                                0 => import_remmina_file(&path).map(|conn| vec![conn]),
-                                1 => import_ssh_config_file(&path),
-                                2 => import_rdp_file(&path).map(|conn| vec![conn]),
-                                _ => std::fs::read_to_string(&path)
-                                    .map_err(crate::importers::ImporterError::from)
-                                    .and_then(|content| import_connections_json(&content)),
-                            };
-                            let connections = match result {
-                                Ok(connections) => connections,
-                                Err(error) => {
-                                    banner_inner
-                                        .set_title(&format!("Could not import file: {}", error));
-                                    banner_inner.set_revealed(true);
-                                    return;
-                                }
-                            };
-                            banner_inner.set_revealed(false);
-                            let desc = path
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("Configuration")
-                                .to_string();
-                            let found = connections
-                                .into_iter()
-                                .map(|connection| ImportCandidate {
-                                    connection,
-                                    source_desc: desc.clone(),
-                                    selected: Rc::new(RefCell::new(true)),
-                                })
-                                .collect();
-                            *candidates_inner.borrow_mut() = found;
-                            refresh_inner();
-                        }
-                    }
-                }
-            });
-
-            dialog.show();
-        });
-
-        // Select All / Deselect All
-        let candidates_sa = candidates.clone();
-        let refresh_sa = refresh_list.clone();
-        select_all_btn.connect_clicked(move |_| {
-            for c in candidates_sa.borrow().iter() {
-                *c.selected.borrow_mut() = true;
+        let conflict_row = row![
+            text("On Conflict").size(12),
+            pick_list(
+                ConflictChoice::ALL,
+                Some(self.conflict),
+                ImportMessage::ConflictChanged,
+            )
+            .padding([6, 10])
+            .text_size(12)
+            .style(theme::pick_list_style),
+            space::horizontal(),
+            if !self.staged.is_empty() {
+                Element::from(
+                    button(text("Clear").size(12))
+                        .on_press(ImportMessage::ClearStaged)
+                        .padding([6, 10])
+                        .style(theme::ghost_button),
+                )
+            } else {
+                Element::from(space().width(Length::Fixed(0.0)))
             }
-            refresh_sa();
-        });
+        ]
+        .spacing(10)
+        .align_y(Vertical::Center);
 
-        let candidates_da = candidates.clone();
-        let refresh_da = refresh_list.clone();
-        deselect_all_btn.connect_clicked(move |_| {
-            for c in candidates_da.borrow().iter() {
-                *c.selected.borrow_mut() = false;
+        let intro = if cfg!(windows) {
+            "Import connections from OpenSSH config, .rdp files, Remmina profiles, or VER JSON backups."
+        } else {
+            "Import connections from Remmina, OpenSSH config, .rdp files, or VER JSON backups."
+        };
+
+        let mut body = column![
+            text(intro).size(12).style(|t: &Theme| text::Style {
+                color: Some(VerColors::from_theme(t).text_muted),
+            }),
+            sources,
+            conflict_row,
+        ]
+        .spacing(10);
+
+        if let Some(err) = &self.error {
+            body = body.push(info_banner(err, true, None));
+        } else if let Some(status) = &self.status {
+            body = body.push(text(status).size(12).style(|t: &Theme| text::Style {
+                color: Some(VerColors::from_theme(t).text_muted),
+            }));
+        }
+
+        let preview: Element<'_, ImportMessage> = if self.staged.is_empty() {
+            container(
+                text("No connections staged for import yet.")
+                    .size(13)
+                    .style(|t: &Theme| text::Style {
+                        color: Some(VerColors::from_theme(t).text_muted),
+                    }),
+            )
+            .padding(24)
+            .center_x(Length::Fill)
+            .into()
+        } else {
+            let mut list = column![].spacing(6);
+            for conn in &self.staged {
+                list = list.push(
+                    container(
+                        row![
+                            text(&conn.name).size(13).width(Length::Fill),
+                            text(format!("{}:{}", conn.host, conn.resolve_port()))
+                                .size(11)
+                                .style(|t: &Theme| text::Style {
+                                    color: Some(VerColors::from_theme(t).text_muted),
+                                }),
+                            protocol_pill(conn.protocol.as_str()),
+                        ]
+                        .spacing(8)
+                        .align_y(Vertical::Center),
+                    )
+                    .padding([7, 10])
+                    .style(theme::surface_card_container),
+                );
             }
-            refresh_da();
-        });
+            scrollable(list).height(Length::Fixed(220.0)).into()
+        };
 
-        // Cancel
-        let win_cancel = window.downgrade();
-        cancel_btn.connect_clicked(move |_| {
-            if let Some(win) = win_cancel.upgrade() {
-                win.close();
-            }
-        });
+        body = body.push(preview);
 
-        // Import Button
-        let on_import = Rc::new(on_import);
-        let win_import = window.downgrade();
-        let candidates_final = candidates.clone();
-        let strategy_combo_final = strategy_combo.clone();
-        import_btn.connect_clicked(move |_| {
-            let strategy = match strategy_combo_final.selected() {
-                0 => ImportConflictStrategy::SkipDuplicates,
-                1 => ImportConflictStrategy::Overwrite,
-                _ => ImportConflictStrategy::RenameWithSuffix,
-            };
+        let mut commit_btn = button(text(format!("Import ({})", self.staged.len())).size(13))
+            .padding([8, 16])
+            .style(theme::primary_button);
+        if !self.staged.is_empty() {
+            commit_btn = commit_btn.on_press(ImportMessage::CommitImport);
+        }
 
-            let to_import: Vec<Connection> = candidates_final
-                .borrow()
-                .iter()
-                .filter(|c| *c.selected.borrow())
-                .map(|c| c.connection.clone())
-                .collect();
+        let footer = row![
+            button(text("Cancel").size(13))
+                .on_press(ImportMessage::Close)
+                .padding([8, 14])
+                .style(theme::ghost_button),
+            space::horizontal(),
+            commit_btn,
+        ]
+        .align_y(Vertical::Center);
 
-            match on_import(to_import, strategy) {
-                Ok(()) => {
-                    if let Some(win) = win_import.upgrade() {
-                        win.close();
-                    }
-                }
-                Err(message) => {
-                    banner.set_title(&message);
-                    banner.set_revealed(true);
-                }
-            }
-        });
-
-        window.present();
+        modal_overlay(
+            "Import Connections",
+            body.into(),
+            Some(footer.into()),
+            560.0,
+            ImportMessage::Close,
+        )
     }
 }

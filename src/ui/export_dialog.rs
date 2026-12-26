@@ -1,364 +1,224 @@
-use std::cell::RefCell;
-use std::fs;
-use std::rc::Rc;
+use std::collections::HashSet;
+use std::path::PathBuf;
 
-use gtk::prelude::*;
-use libadwaita as adw;
-use libadwaita::prelude::*;
+use iced::alignment::Vertical;
+use iced::widget::{button, checkbox, column, container, row, scrollable, space, text};
+use iced::{Element, Length, Theme};
 
-use crate::importers::{export_connections_json, export_rdp_file};
 use crate::models::{Connection, Protocol};
+use crate::ui::components::{modal_overlay, protocol_pill};
+use crate::ui::icons::{colored_icon, icon, IconKind};
+use crate::ui::theme::{self, VerColors};
 
-#[derive(Clone)]
-struct ExportCandidate {
-    pub connection: Connection,
-    pub selected: Rc<RefCell<bool>>,
+#[derive(Debug, Clone)]
+pub struct ExportDialog {
+    pub selected_ids: HashSet<String>,
 }
 
-pub struct ExportDialog;
+#[derive(Debug, Clone)]
+pub enum ExportMessage {
+    ToggleItem(String, bool),
+    SelectAll,
+    DeselectAll,
+    ExportJsonSelected,
+    ExportRdpSelected,
+    JsonPathChosen(Option<PathBuf>),
+    RdpPathChosen(Option<PathBuf>),
+    Close,
+}
 
 impl ExportDialog {
-    pub fn show(
-        parent: &impl IsA<gtk::Window>,
-        connections: &[Connection],
-        selected_connection: Option<&Connection>,
-    ) {
-        let window = adw::Window::builder()
-            .transient_for(parent)
-            .modal(true)
-            .title("Export Connections")
-            .default_width(560)
-            .default_height(580)
-            .build();
-
-        let header_bar = adw::HeaderBar::new();
-        let title = adw::WindowTitle::new(
-            "Export Connections",
-            "Choose format and select connections to export",
-        );
-        header_bar.set_title_widget(Some(&title));
-
-        let toolbar_view = adw::ToolbarView::new();
-        toolbar_view.add_top_bar(&header_bar);
-
-        let content_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        content_box.set_margin_top(16);
-        content_box.set_margin_bottom(16);
-        content_box.set_margin_start(16);
-        content_box.set_margin_end(16);
-
-        // Format Selection Group
-        let format_group = adw::PreferencesGroup::builder()
-            .title("Export Format")
-            .build();
-
-        let format_types = gtk::StringList::new(&[
-            "VER JSON Backup (.json - multi-connection)",
-            "Microsoft RDP File (.rdp - single profile)",
-        ]);
-
-        let format_combo = adw::ComboRow::builder()
-            .title("Format")
-            .model(&format_types)
-            .build();
-        format_group.add(&format_combo);
-
-        // Selection List Group
-        let list_group = adw::PreferencesGroup::builder()
-            .title("Select Connections")
-            .description("Check the connections you want to include in the export")
-            .build();
-
-        let select_all_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let select_all_btn = gtk::Button::builder()
-            .label("Select All")
-            .css_classes(vec!["flat"])
-            .build();
-        let deselect_all_btn = gtk::Button::builder()
-            .label("Deselect All")
-            .css_classes(vec!["flat"])
-            .build();
-        select_all_box.append(&select_all_btn);
-        select_all_box.append(&deselect_all_btn);
-
-        let list_box = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .css_classes(vec!["boxed-list"])
-            .build();
-
-        list_group.add(&select_all_box);
-        list_group.add(&list_box);
-
-        // Bottom Action Buttons
-        let bottom_box = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        bottom_box.set_halign(gtk::Align::End);
-        bottom_box.set_margin_top(8);
-
-        let cancel_btn = gtk::Button::builder().label("Cancel").build();
-        let export_btn = gtk::Button::builder()
-            .label("Export Selected (0)...")
-            .css_classes(vec!["suggested-action", "pill"])
-            .sensitive(false)
-            .build();
-
-        bottom_box.append(&cancel_btn);
-        bottom_box.append(&export_btn);
-
-        content_box.append(&format_group);
-        content_box.append(&list_group);
-        content_box.append(&bottom_box);
-
-        let clamp = adw::Clamp::builder()
-            .maximum_size(580)
-            .child(&content_box)
-            .build();
-
-        let scrolled = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .vscrollbar_policy(gtk::PolicyType::Automatic)
-            .child(&clamp)
-            .build();
-
-        let banner = adw::Banner::builder().revealed(false).build();
-        toolbar_view.add_top_bar(&banner);
-
-        toolbar_view.set_content(Some(&scrolled));
-        window.set_content(Some(&toolbar_view));
-
-        // Build Candidates: If selected_connection is present, pre-check only that connection; otherwise pre-check all
-        let sel_id = selected_connection.map(|c| c.id.as_str());
-        let candidates: Rc<RefCell<Vec<ExportCandidate>>> = Rc::new(RefCell::new(
-            connections
-                .iter()
-                .map(|conn| {
-                    let initial_checked = match sel_id {
-                        Some(id) => conn.id == id,
-                        None => true,
-                    };
-                    ExportCandidate {
-                        connection: conn.clone(),
-                        selected: Rc::new(RefCell::new(initial_checked)),
-                    }
-                })
-                .collect(),
-        ));
-
-        // Refresh List UI
-        let refresh_list = {
-            let candidates = candidates.clone();
-            let list_box = list_box.clone();
-            let export_btn = export_btn.clone();
-            let format_combo = format_combo.clone();
-            let banner = banner.clone();
-
-            move || {
-                while let Some(child) = list_box.first_child() {
-                    list_box.remove(&child);
-                }
-
-                let items = candidates.borrow();
-                let is_rdp_format = format_combo.selected() == 1;
-                let mut checked_count = 0;
-
-                if is_rdp_format {
-                    banner
-                        .set_title("Microsoft RDP format exports the first selected RDP profile.");
-                    banner.set_revealed(true);
-                } else {
-                    banner.set_revealed(false);
-                }
-
-                for cand in items.iter() {
-                    if is_rdp_format
-                        && !matches!(cand.connection.protocol, Protocol::Rdp | Protocol::Xrdp)
-                    {
-                        continue;
-                    }
-
-                    let row = adw::ActionRow::builder()
-                        .title(&cand.connection.name)
-                        .subtitle(format!(
-                            "{}@{} ({})",
-                            cand.connection.username,
-                            cand.connection.host,
-                            cand.connection.protocol
-                        ))
-                        .use_markup(false)
-                        .build();
-
-                    let check = gtk::CheckButton::builder()
-                        .active(*cand.selected.borrow())
-                        .build();
-
-                    let selected_flag = cand.selected.clone();
-                    let export_btn_clone = export_btn.clone();
-                    let format_combo_clone = format_combo.clone();
-                    let candidates_clone = candidates.clone();
-                    check.connect_toggled(move |btn| {
-                        *selected_flag.borrow_mut() = btn.is_active();
-                        let is_rdp = format_combo_clone.selected() == 1;
-                        let count = candidates_clone
-                            .borrow()
-                            .iter()
-                            .filter(|c| {
-                                (!is_rdp
-                                    || matches!(
-                                        c.connection.protocol,
-                                        Protocol::Rdp | Protocol::Xrdp
-                                    ))
-                                    && *c.selected.borrow()
-                            })
-                            .count();
-                        export_btn_clone.set_sensitive(count > 0);
-                        export_btn_clone.set_label(&format!("Export Selected ({})", count));
-                    });
-
-                    if *cand.selected.borrow() {
-                        checked_count += 1;
-                    }
-
-                    row.add_prefix(&check);
-                    row.set_activatable_widget(Some(&check));
-                    list_box.append(&row);
-                }
-
-                export_btn.set_sensitive(checked_count > 0);
-                export_btn.set_label(&format!("Export Selected ({})", checked_count));
+    pub fn open(connections: &[Connection], focused_id: Option<&str>) -> Self {
+        let mut selected_ids = HashSet::new();
+        if let Some(id) = focused_id {
+            if connections.iter().any(|c| c.id == id) {
+                selected_ids.insert(id.to_string());
             }
+        }
+        if selected_ids.is_empty() {
+            for c in connections {
+                selected_ids.insert(c.id.clone());
+            }
+        }
+        Self { selected_ids }
+    }
+
+    pub fn view<'a>(
+        &'a self,
+        connections: &'a [Connection],
+        focused: Option<&'a Connection>,
+    ) -> Element<'a, ExportMessage> {
+        let selected_count = connections
+            .iter()
+            .filter(|c| self.selected_ids.contains(&c.id))
+            .count();
+
+        let controls = row![
+            text(format!(
+                "Select connections to include in JSON backup ({} / {} selected)",
+                selected_count,
+                connections.len()
+            ))
+            .size(12)
+            .style(|t: &Theme| text::Style {
+                color: Some(VerColors::from_theme(t).text_muted),
+            })
+            .width(Length::Fill),
+            button(text("Select All").size(11))
+                .on_press(ExportMessage::SelectAll)
+                .padding([4, 9])
+                .style(theme::secondary_button),
+            button(text("Deselect All").size(11))
+                .on_press(ExportMessage::DeselectAll)
+                .padding([4, 9])
+                .style(theme::secondary_button),
+        ]
+        .spacing(6)
+        .align_y(Vertical::Center);
+
+        let checklist: Element<'a, ExportMessage> = if connections.is_empty() {
+            container(
+                text("No saved connections to export.")
+                    .size(13)
+                    .style(|t: &Theme| text::Style {
+                        color: Some(VerColors::from_theme(t).text_muted),
+                    }),
+            )
+            .padding(20)
+            .center_x(Length::Fill)
+            .into()
+        } else {
+            let mut list = column![].spacing(5);
+            for conn in connections {
+                let checked = self.selected_ids.contains(&conn.id);
+                let id = conn.id.clone();
+                list = list.push(
+                    container(
+                        row![
+                            checkbox(checked)
+                                .label(if conn.name.trim().is_empty() {
+                                    "Untitled"
+                                } else {
+                                    conn.name.as_str()
+                                })
+                                .on_toggle(move |v| ExportMessage::ToggleItem(id.clone(), v))
+                                .size(16.0)
+                                .text_size(13),
+                            space::horizontal(),
+                            text(format!("{}:{}", conn.host, conn.resolve_port()))
+                                .size(11)
+                                .style(|t: &Theme| text::Style {
+                                    color: Some(VerColors::from_theme(t).text_muted),
+                                }),
+                            protocol_pill(conn.protocol.as_str()),
+                        ]
+                        .spacing(8)
+                        .align_y(Vertical::Center),
+                    )
+                    .padding([6, 10])
+                    .style(theme::surface_card_container),
+                );
+            }
+            scrollable(list).height(Length::Fixed(190.0)).into()
         };
 
-        refresh_list();
-
-        // React to Format changes
-        {
-            let refresh = refresh_list.clone();
-            format_combo.connect_selected_notify(move |_| {
-                refresh();
-            });
+        let mut json_btn = button(
+            row![
+                colored_icon(IconKind::Export, 14.0, iced::Color::WHITE),
+                text(format!("Export JSON ({})…", selected_count)).size(12)
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center),
+        )
+        .padding([8, 14])
+        .style(theme::primary_button);
+        if selected_count > 0 {
+            json_btn = json_btn.on_press(ExportMessage::ExportJsonSelected);
         }
 
-        // Select All / Deselect All
-        {
-            let candidates = candidates.clone();
-            let refresh = refresh_list.clone();
-            select_all_btn.connect_clicked(move |_| {
-                for c in candidates.borrow_mut().iter_mut() {
-                    *c.selected.borrow_mut() = true;
-                }
-                refresh();
-            });
+        let json_card = container(
+            column![
+                row![
+                    column![
+                        text("VER JSON Backup").size(14),
+                        text("Passwords remain in the OS keyring and are excluded from backups.")
+                            .size(11)
+                            .style(|t: &Theme| text::Style {
+                                color: Some(VerColors::from_theme(t).text_muted),
+                            }),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    json_btn,
+                ]
+                .spacing(12)
+                .align_y(Vertical::Center),
+                controls,
+                checklist,
+            ]
+            .spacing(10),
+        )
+        .padding([12, 14])
+        .style(theme::surface_card_container);
+
+        let can_export_rdp =
+            focused.is_some_and(|c| matches!(c.protocol, Protocol::Rdp | Protocol::Xrdp));
+        let rdp_subtitle = match focused {
+            Some(c) if can_export_rdp => {
+                format!("Export '{}' as a standard Microsoft .rdp file.", c.name)
+            }
+            Some(c) => format!(
+                "Selected connection '{}' uses {} (only RDP/XRDP can export to .rdp).",
+                c.name,
+                c.protocol.as_str()
+            ),
+            None => "Select an RDP or XRDP connection in the sidebar first.".to_string(),
+        };
+
+        let mut rdp_btn = button(
+            row![icon(IconKind::Export, 14.0), text("Export .rdp…").size(12)]
+                .spacing(6)
+                .align_y(Vertical::Center),
+        )
+        .padding([8, 14])
+        .style(theme::secondary_button);
+        if can_export_rdp {
+            rdp_btn = rdp_btn.on_press(ExportMessage::ExportRdpSelected);
         }
 
-        {
-            let candidates = candidates.clone();
-            let refresh = refresh_list.clone();
-            deselect_all_btn.connect_clicked(move |_| {
-                for c in candidates.borrow_mut().iter_mut() {
-                    *c.selected.borrow_mut() = false;
-                }
-                refresh();
-            });
-        }
+        let rdp_card = container(
+            row![
+                column![
+                    text("Standard RDP File (.rdp)").size(14),
+                    text(rdp_subtitle).size(11).style(|t: &Theme| text::Style {
+                        color: Some(VerColors::from_theme(t).text_muted),
+                    }),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+                rdp_btn,
+            ]
+            .spacing(12)
+            .align_y(Vertical::Center),
+        )
+        .padding([12, 14])
+        .style(theme::surface_card_container);
 
-        // Cancel
-        {
-            let win = window.clone();
-            cancel_btn.connect_clicked(move |_| {
-                win.close();
-            });
-        }
+        let body = column![json_card, rdp_card].spacing(12);
+        let footer = row![
+            space::horizontal(),
+            button(text("Close").size(13))
+                .on_press(ExportMessage::Close)
+                .padding([8, 16])
+                .style(theme::secondary_button),
+        ];
 
-        // Export Action
-        {
-            let win_export = window.clone();
-            let format_combo_export = format_combo.clone();
-            let candidates_export = candidates.clone();
-            let banner_export = banner.clone();
-
-            export_btn.connect_clicked(move |_| {
-                let is_rdp_format = format_combo_export.selected() == 1;
-                let target_conns: Vec<Connection> = candidates_export
-                    .borrow()
-                    .iter()
-                    .filter(|c| {
-                        (!is_rdp_format
-                            || matches!(c.connection.protocol, Protocol::Rdp | Protocol::Xrdp))
-                            && *c.selected.borrow()
-                    })
-                    .map(|c| c.connection.clone())
-                    .collect();
-
-                if target_conns.is_empty() {
-                    return;
-                }
-
-                let (suggested_name, filter_name, filter_pattern) = if is_rdp_format {
-                    let name = target_conns
-                        .first()
-                        .map(|c| format!("{}.rdp", c.name))
-                        .unwrap_or_else(|| "connection.rdp".to_string());
-                    (name, "RDP Configuration Files (*.rdp)", "*.rdp")
-                } else {
-                    (
-                        "ver_backup.json".to_string(),
-                        "JSON Files (*.json)",
-                        "*.json",
-                    )
-                };
-
-                let save_dialog = gtk::FileChooserNative::new(
-                    Some("Save Exported Connections"),
-                    Some(&win_export),
-                    gtk::FileChooserAction::Save,
-                    Some("Save"),
-                    Some("Cancel"),
-                );
-
-                save_dialog.set_current_name(&suggested_name);
-                let filter = gtk::FileFilter::new();
-                filter.set_name(Some(filter_name));
-                filter.add_pattern(filter_pattern);
-                save_dialog.add_filter(&filter);
-
-                let conns_for_save = target_conns.clone();
-                let win_to_close = win_export.clone();
-                let banner_save = banner_export.clone();
-
-                save_dialog.connect_response(move |d, response| {
-                    if response == gtk::ResponseType::Accept {
-                        if let Some(file) = d.file() {
-                            if let Some(path) = file.path() {
-                                let result = if is_rdp_format {
-                                    if let Some(conn) = conns_for_save.first() {
-                                        let rdp_content = export_rdp_file(conn);
-                                        fs::write(&path, rdp_content).map_err(|e| e.to_string())
-                                    } else {
-                                        Err("No connection selected to export as RDP".to_string())
-                                    }
-                                } else {
-                                    match export_connections_json(&conns_for_save) {
-                                        Ok(json) => {
-                                            fs::write(&path, json).map_err(|e| e.to_string())
-                                        }
-                                        Err(e) => Err(e.to_string()),
-                                    }
-                                };
-
-                                if let Err(e) = result {
-                                    banner_save.set_title(&format!("Export failed: {}", e));
-                                    banner_save.set_revealed(true);
-                                } else {
-                                    win_to_close.close();
-                                }
-                            }
-                        }
-                    }
-                });
-
-                save_dialog.show();
-            });
-        }
-
-        window.present();
+        modal_overlay(
+            "Export Connections",
+            body.into(),
+            Some(footer.into()),
+            560.0,
+            ExportMessage::Close,
+        )
     }
 }

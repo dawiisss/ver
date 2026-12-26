@@ -1,12 +1,17 @@
 use anyhow::{Context, Result};
+#[cfg(unix)]
 use oo7::Keyring;
+#[cfg(unix)]
 use std::collections::HashMap;
+#[cfg(unix)]
 use tokio::sync::OnceCell;
 
 pub const SERVICE_NAME: &str = "ver_remote_connection_manager";
 
+#[cfg(unix)]
 static CACHED_KEYRING: OnceCell<Keyring> = OnceCell::const_new();
 
+#[cfg(unix)]
 async fn get_cached_keyring() -> Result<&'static Keyring> {
     // Failed initialization is retried, allowing a keyring started later to recover.
     CACHED_KEYRING
@@ -19,6 +24,7 @@ async fn get_cached_keyring() -> Result<&'static Keyring> {
 }
 
 /// Retrieves password for connection ID from Secret Service (oo7 keyring).
+#[cfg(unix)]
 async fn get_password_inner(id: &str) -> Result<Option<String>> {
     let keyring = get_cached_keyring().await?;
 
@@ -64,6 +70,7 @@ async fn get_password_inner(id: &str) -> Result<Option<String>> {
 }
 
 /// Stores password for connection ID in Secret Service (oo7 keyring).
+#[cfg(unix)]
 async fn set_password_inner(id: &str, password: &str) -> Result<()> {
     let keyring = get_cached_keyring().await?;
 
@@ -87,6 +94,7 @@ async fn set_password_inner(id: &str, password: &str) -> Result<()> {
 }
 
 /// Deletes stored password for connection ID from Secret Service.
+#[cfg(unix)]
 async fn delete_password_inner(id: &str) -> Result<()> {
     let keyring = get_cached_keyring().await?;
 
@@ -118,6 +126,54 @@ async fn delete_password_inner(id: &str) -> Result<()> {
             .context("Failed to delete password from keyring")?;
     }
 
+    Ok(())
+}
+
+/// Retrieves password for connection ID from Windows Credential Manager.
+#[cfg(windows)]
+async fn get_password_inner(id: &str) -> Result<Option<String>> {
+    let entry = keyring::Entry::new(SERVICE_NAME, id)
+        .context("Failed to initialize Windows Credential Manager entry")?;
+    match entry.get_password() {
+        Ok(pw) => Ok(Some(pw)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(err) => Err(err).context("Failed to read password from Windows Credential Manager"),
+    }
+}
+
+/// Stores password for connection ID in Windows Credential Manager.
+#[cfg(windows)]
+async fn set_password_inner(id: &str, password: &str) -> Result<()> {
+    let entry = keyring::Entry::new(SERVICE_NAME, id)
+        .context("Failed to initialize Windows Credential Manager entry")?;
+    entry
+        .set_password(password)
+        .context("Failed to store password in Windows Credential Manager")
+}
+
+/// Deletes stored password for connection ID from Windows Credential Manager.
+#[cfg(windows)]
+async fn delete_password_inner(id: &str) -> Result<()> {
+    let entry = keyring::Entry::new(SERVICE_NAME, id)
+        .context("Failed to initialize Windows Credential Manager entry")?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(err) => Err(err).context("Failed to delete password from Windows Credential Manager"),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn get_password_inner(_id: &str) -> Result<Option<String>> {
+    Ok(None)
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn set_password_inner(_id: &str, _password: &str) -> Result<()> {
+    anyhow::bail!("Secret storage is not supported on this platform")
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn delete_password_inner(_id: &str) -> Result<()> {
     Ok(())
 }
 
@@ -218,6 +274,7 @@ mod tests {
         assert_eq!(run_async(async { Ok(42) }).await.unwrap(), 42);
     }
 
+    #[cfg(unix)]
     #[test]
     fn unavailable_keyring_returns_errors_without_touching_user_secrets() {
         const CHILD: &str = "VER_KEYRING_FAILURE_TEST_CHILD";

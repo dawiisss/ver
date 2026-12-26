@@ -56,68 +56,32 @@ impl Ipv4Subnet {
 }
 
 /// Enumerate active IPv4 interfaces with their actual netmasks; never invent a fallback LAN.
-#[cfg(unix)]
 pub fn local_ipv4_subnets() -> Result<Vec<(String, Ipv4Subnet)>, String> {
-    struct Addresses(*mut libc::ifaddrs);
-    impl Drop for Addresses {
-        fn drop(&mut self) {
-            // SAFETY: getifaddrs allocated this list; this guard owns it exactly once.
-            unsafe {
-                libc::freeifaddrs(self.0);
-            }
-        }
-    }
-    let mut head = std::ptr::null_mut();
-    // SAFETY: head is a valid output pointer; the guard frees the returned list.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return Err(format!(
-            "Cannot enumerate network interfaces: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let addresses = Addresses(head);
-    let mut current = addresses.0;
+    let interfaces = if_addrs::get_if_addrs()
+        .map_err(|e| format!("Cannot enumerate network interfaces: {}", e))?;
+
     let mut result = Vec::new();
-    while !current.is_null() {
-        // SAFETY: current is a live node in the owned getifaddrs list. The family check
-        // guarantees the address and netmask have sockaddr_in layout.
-        unsafe {
-            let interface = &*current;
-            if !interface.ifa_addr.is_null()
-                && !interface.ifa_netmask.is_null()
-                && !interface.ifa_name.is_null()
-                && (*interface.ifa_addr).sa_family == libc::AF_INET as libc::sa_family_t
-                && interface.ifa_flags & libc::IFF_UP as u32 != 0
-                && interface.ifa_flags & libc::IFF_LOOPBACK as u32 == 0
-            {
-                let address = &*(interface.ifa_addr as *const libc::sockaddr_in);
-                let netmask = &*(interface.ifa_netmask as *const libc::sockaddr_in);
-                let mask = u32::from_be(netmask.sin_addr.s_addr);
-                let prefix = mask.leading_ones() as u8;
-                let expected = u32::MAX.checked_shl(u32::from(32 - prefix)).unwrap_or(0);
-                if mask == expected {
-                    let subnet = Ipv4Subnet {
-                        network: u32::from_be(address.sin_addr.s_addr) & mask,
-                        prefix,
-                    };
-                    let name = std::ffi::CStr::from_ptr(interface.ifa_name)
-                        .to_string_lossy()
-                        .into_owned();
-                    if !result.iter().any(|(_, existing)| *existing == subnet) {
-                        result.push((name, subnet));
-                    }
+    for interface in interfaces {
+        if interface.is_loopback() {
+            continue;
+        }
+        if let if_addrs::IfAddr::V4(v4) = interface.addr {
+            let mask = u32::from(v4.netmask);
+            let prefix = mask.leading_ones() as u8;
+            let expected = u32::MAX.checked_shl(u32::from(32 - prefix)).unwrap_or(0);
+            if mask == expected {
+                let subnet = Ipv4Subnet {
+                    network: u32::from(v4.ip) & mask,
+                    prefix,
+                };
+                if !result.iter().any(|(_, existing)| *existing == subnet) {
+                    result.push((interface.name, subnet));
                 }
             }
-            current = interface.ifa_next;
         }
     }
     result.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(result)
-}
-
-#[cfg(not(unix))]
-pub fn local_ipv4_subnets() -> Result<Vec<(String, Ipv4Subnet)>, String> {
-    Err("Automatic interface discovery is unavailable; enter an IPv4 CIDR range".into())
 }
 
 /// Default UDP port for Wake-on-LAN (Discard protocol port 9).

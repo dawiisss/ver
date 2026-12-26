@@ -73,6 +73,6 @@ Feature requests are very welcome! Please open an issue outlining:
 
 ## Architecture & Code Guidelines
 
-* **Rust / GTK4 / Libadwaita**: Maintain GNOME Human Interface Guidelines (HIG) compliance.
-* **Concurrency**: Use non-blocking async tasks and channels (`async_channel`, `glib::MainContext`) to keep the UI smooth and responsive. Never block the GTK main thread with network or disk I/O.
-* **Security First**: Passwords must always be stored via Secret Service Keyring (`oo7`) or piped via stdin (`/from-stdin:force`). Never write unencrypted credentials to configuration files or logs.
+* **Rust / Iced (Elm Architecture)**: Keep UI state declarative inside `VerApp` / `Message` / `update()` / `view()` and avoid platform-specific OS calls in `src/ui/`.
+* **Concurrency**: Use non-blocking Tokio `Task`s, `Subscription`s, and `async_channel` streams so network probes, keyring lookups, and session log capture never block UI rendering.
+* **Security First**: Passwords must always be stored via the native OS keyring (`oo7` on Linux, Windows Credential Manager via `keyring` on Windows) and passed over stdin (`/from-stdin:force`) rather than command-line arguments. Never write unencrypted credentials to configuration files or logs.

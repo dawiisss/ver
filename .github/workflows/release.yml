@@ -1,4 +1,4 @@
-name: Release
+name: Build & Release Packages
 
 on:
   push:
@@ -9,8 +9,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-and-publish:
-    name: Build & Publish Release Packages
+  build-linux:
+    name: Build Linux Packages
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -22,7 +22,7 @@ jobs:
       - name: Install system & packaging dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev pkg-config alien rpm zstd wget
+          sudo apt-get install -y pkg-config libfontconfig1-dev libxkbcommon-dev libwayland-dev alien rpm zstd wget
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -54,7 +54,7 @@ jobs:
           cp data/io.github.dawiisss.ver.svg staging/
           tar -czvf ver-linux-x86_64-${{ github.ref_name }}.tar.gz -C staging .
 
-      - name: Create GitHub Release and Upload Artifacts
+      - name: Upload Linux release artifacts
         uses: softprops/action-gh-release@v2
         with:
           files: |
@@ -63,4 +63,38 @@ jobs:
             *.pkg.tar.zst
             *.AppImage
             ver-linux-x86_64-${{ github.ref_name }}.tar.gz
+          generate_release_notes: true
+
+  build-windows:
+    name: Build Windows Package
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --verbose
+
+      - name: Package Portable Windows Archive (.zip)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path staging | Out-Null
+          Copy-Item target\release\ver.exe staging\ver.exe
+          Copy-Item LICENSE staging\LICENSE
+          Copy-Item README.md staging\README.md
+          Compress-Archive -Path staging\* -DestinationPath "ver-windows-x86_64-${{ github.ref_name }}.zip" -Force
+
+      - name: Upload Windows release artifact
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ver-windows-x86_64-${{ github.ref_name }}.zip
           generate_release_notes: true
