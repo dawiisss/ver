@@ -8,9 +8,10 @@ use std::process::{Child, Command, Stdio};
 
 mod tunnel;
 pub(crate) use tunnel::open_ssh_tunnel_cancellable;
-pub use tunnel::{build_tunnel_args, open_ssh_tunnel, SshTunnel};
+pub use tunnel::{build_tunnel_args, build_windows_tunnel_args, open_ssh_tunnel, SshTunnel};
 
-/// Linux terminal emulator search order for interactive SSH sessions.
+/// Terminal emulator search order for interactive SSH sessions.
+#[cfg(unix)]
 pub const TERMINAL_CANDIDATES: &[&str] = &[
     "ptyxis",
     "kgx",
@@ -22,13 +23,45 @@ pub const TERMINAL_CANDIDATES: &[&str] = &[
     "xterm",
 ];
 
+/// Windows terminal emulator search order for interactive SSH sessions.
+#[cfg(windows)]
+pub const TERMINAL_CANDIDATES: &[&str] = &[
+    "wt.exe",
+    "alacritty.exe",
+    "wezterm.exe",
+    "ssh.exe",
+    "pwsh.exe",
+    "powershell.exe",
+];
+
+#[cfg(not(any(unix, windows)))]
+pub const TERMINAL_CANDIDATES: &[&str] = &["xterm"];
+
 /// Searches for a binary by name in the directories listed in system `PATH`.
 pub fn find_binary_in_path(binary_name: &str) -> Option<PathBuf> {
     let path_os = env::var_os("PATH")?;
+    #[cfg(windows)]
+    let extensions: Vec<String> = {
+        let has_ext = std::path::Path::new(binary_name).extension().is_some();
+        if has_ext {
+            vec![String::new()]
+        } else {
+            let pathext = env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into());
+            let mut exts = vec![String::new()];
+            exts.extend(
+                pathext
+                    .split(';')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+            );
+            exts
+        }
+    };
+
     for dir in env::split_paths(&path_os) {
-        let candidate = dir.join(binary_name);
         #[cfg(unix)]
         {
+            let candidate = dir.join(binary_name);
             use std::os::unix::fs::PermissionsExt;
             if let Ok(meta) = candidate.metadata() {
                 if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
@@ -36,8 +69,23 @@ pub fn find_binary_in_path(binary_name: &str) -> Option<PathBuf> {
                 }
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
+            for ext in &extensions {
+                let name = if ext.is_empty() {
+                    binary_name.to_string()
+                } else {
+                    format!("{}{}", binary_name, ext)
+                };
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let candidate = dir.join(binary_name);
             if candidate.is_file() {
                 return Some(candidate);
             }
@@ -79,12 +127,22 @@ pub fn build_rdp_args(conn: &Connection, _password: Option<&str>) -> Vec<String>
     let port = conn.resolve_port();
     let mut args = vec![format!("/v:{}", format_host_port(&conn.host, port))];
 
-    if !conn.username.trim().is_empty() {
-        args.push(format!("/u:{}", conn.username.trim()));
-    }
+    let username = conn.username.trim();
+    let domain = conn.advanced_settings.rdp_domain.trim();
 
-    if !conn.advanced_settings.rdp_domain.trim().is_empty() {
-        args.push(format!("/d:{}", conn.advanced_settings.rdp_domain.trim()));
+    // FreeRDP 3 + Windows NLA requires MicrosoftAccount\email in /u: with /d: omitted.
+    if domain.eq_ignore_ascii_case("MicrosoftAccount")
+        && username.contains('@')
+        && !username.contains('\\')
+    {
+        args.push(format!("/u:MicrosoftAccount\\{}", username));
+    } else {
+        if !username.is_empty() {
+            args.push(format!("/u:{}", username));
+        }
+        if !domain.is_empty() {
+            args.push(format!("/d:{}", domain));
+        }
     }
 
     match conn.advanced_settings.rdp_security {
@@ -355,8 +413,18 @@ pub fn build_terminal_command(
                 .join(" ");
             cmd.arg("-e").arg(ssh_str);
         }
-        "wezterm" => {
+        "wezterm" | "wezterm.exe" => {
             cmd.arg("start").arg("--").args(&ssh_args);
+        }
+        "wt" | "wt.exe" => {
+            cmd.arg("new-tab").arg("--").args(&ssh_args);
+        }
+        "ssh" | "ssh.exe" => {
+            // Skip the leading "ssh" element because the command itself is ssh.exe.
+            cmd.args(ssh_args.iter().skip(1));
+        }
+        "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe" => {
+            cmd.arg("-NoLogo").arg("-Command").arg("&").args(&ssh_args);
         }
         _ => {
             // konsole, alacritty, foot, xterm and fallbacks
@@ -374,14 +442,43 @@ pub fn build_terminal_command(
         cmd.process_group(0);
     }
 
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        if matches!(term_name, "ssh" | "ssh.exe") {
+            cmd.creation_flags(CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP);
+        } else {
+            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        }
+    }
+
     cmd
 }
 
-/// Spawns an `xfreerdp3` RDP session detached from parent process group.
+/// Build `.rdp` file content tailored for Windows `mstsc.exe`, optionally overriding the target
+/// address when routing through a local SSH tunnel port.
+pub fn build_mstsc_rdp_content(conn: &Connection, tunnel_port: Option<u16>) -> String {
+    let mut effective = conn.clone();
+    if let Some(local_port) = tunnel_port {
+        effective.host = "127.0.0.1".to_string();
+        effective.port = local_port;
+    }
+    let mut content = crate::importers::export_rdp_file(&effective);
+    let domain = conn.advanced_settings.rdp_domain.trim();
+    if !domain.is_empty() && !content.contains("domain:s:") {
+        content.push_str(&format!("domain:s:{}\r\n", domain));
+    }
+    content
+}
+
+/// Spawns an RDP session (`xfreerdp3` on Linux; `wfreerdp`/`mstsc.exe` on Windows).
 pub fn launch_rdp(conn: &Connection, password: Option<&str>) -> Result<Child, String> {
     launch_rdp_with_proxy(conn, password, None)
 }
 
+#[cfg(not(windows))]
 pub(crate) fn launch_rdp_with_proxy(
     conn: &Connection,
     password: Option<&str>,
@@ -408,6 +505,74 @@ pub(crate) fn launch_rdp_with_proxy(
     Ok(child)
 }
 
+#[cfg(windows)]
+pub(crate) fn launch_rdp_with_proxy(
+    conn: &Connection,
+    password: Option<&str>,
+    tunnel_port: Option<u16>,
+) -> Result<Child, String> {
+    check_launch_host(conn)?;
+    conn.advanced_settings.validate_rdp_gateway()?;
+    let password = password.filter(|pass| !pass.is_empty());
+
+    // If FreeRDP for Windows is installed and a password is supplied, prefer wfreerdp for
+    // secure /from-stdin:force password delivery.
+    let wfreerdp_bin =
+        find_binary_in_path("wfreerdp3.exe").or_else(|| find_binary_in_path("wfreerdp.exe"));
+    if let (Some(bin), Some(pass)) = (wfreerdp_bin, password) {
+        let mut effective = conn.clone();
+        if let Some(local_port) = tunnel_port {
+            effective.host = "127.0.0.1".to_string();
+            effective.port = local_port;
+        }
+        let mut args = build_rdp_args(&effective, None);
+        args.push("/from-stdin:force".to_string());
+        let mut cmd = Command::new(&bin);
+        cmd.args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn {} process: {}", bin.display(), e))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            if let Err(error) = writeln!(stdin, "{}", pass) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed to send RDP credentials: {}", error));
+            }
+        }
+        return Ok(child);
+    }
+
+    // Native Windows default: launch mstsc.exe with a temporary .rdp profile (no password in file).
+    let rdp_content = build_mstsc_rdp_content(conn, tunnel_port);
+    let temp_path = env::temp_dir().join(format!("ver-{}.rdp", uuid::Uuid::new_v4()));
+    std::fs::write(&temp_path, rdp_content)
+        .map_err(|e| format!("Failed to write temporary .rdp file: {}", e))?;
+
+    let child = Command::new("mstsc.exe")
+        .arg(&temp_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&temp_path);
+            format!("Failed to spawn mstsc.exe: {}", e)
+        })?;
+
+    // Allow mstsc.exe time to parse the temporary .rdp profile before removing it.
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        let _ = std::fs::remove_file(&temp_path);
+    });
+
+    Ok(child)
+}
+
+#[cfg(not(windows))]
 fn rdp_command(conn: &Connection, has_password: bool, proxy_port: Option<u16>) -> Command {
     let mut args = build_rdp_args(conn, None);
     let mut cmd = Command::new("xfreerdp3");
@@ -582,7 +747,26 @@ pub fn launch_vnc_with_binary(
         .map_err(|err| format!("Failed to spawn {} process: {}", vncviewer_bin, err))
 }
 
-fn configure_vnc_password(cmd: &mut Command, password: &str) -> Result<std::fs::File, String> {
+#[cfg(unix)]
+#[allow(dead_code)]
+struct VncPasswordGuard(std::fs::File);
+
+#[cfg(windows)]
+struct VncPasswordGuard(PathBuf);
+
+#[cfg(windows)]
+impl Drop for VncPasswordGuard {
+    fn drop(&mut self) {
+        let path = self.0.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let _ = std::fs::remove_file(path);
+        });
+    }
+}
+
+#[cfg(unix)]
+fn configure_vnc_password(cmd: &mut Command, password: &str) -> Result<VncPasswordGuard, String> {
     use std::io::{Seek, Write};
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::process::CommandExt;
@@ -638,7 +822,46 @@ fn configure_vnc_password(cmd: &mut Command, password: &str) -> Result<std::fs::
             Ok(())
         });
     }
-    Ok(file)
+    Ok(VncPasswordGuard(file))
+}
+
+#[cfg(windows)]
+fn configure_vnc_password(cmd: &mut Command, password: &str) -> Result<VncPasswordGuard, String> {
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut encoder = Command::new("vncpasswd.exe")
+        .arg("-f")
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("Could not start TigerVNC's vncpasswd.exe: {}", err))?;
+    let wrote_password = writeln!(
+        encoder.stdin.take().expect("vncpasswd has piped stdin"),
+        "{}",
+        password
+    );
+    let output = encoder
+        .wait_with_output()
+        .map_err(|err| format!("vncpasswd.exe failed: {}", err))?;
+    wrote_password.map_err(|err| format!("Could not send password to vncpasswd.exe: {}", err))?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return Err("vncpasswd.exe failed to generate an obfuscated password".into());
+    }
+
+    let path = env::temp_dir().join(format!("ver-vnc-{}.pwd", uuid::Uuid::new_v4()));
+    std::fs::write(&path, &output.stdout)
+        .map_err(|err| format!("Could not write VNC password file: {}", err))?;
+    cmd.arg("-passwd").arg(&path);
+    Ok(VncPasswordGuard(path))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn configure_vnc_password(_cmd: &mut Command, _password: &str) -> Result<(), String> {
+    Err("VNC password passing is not supported on this platform".into())
 }
 
 /// Spawns a `remote-viewer` SPICE session detached from parent process group.
@@ -646,18 +869,47 @@ pub fn launch_spice(conn: &Connection, password: Option<&str>) -> Result<Child, 
     launch_spice_with_binary(conn, password, "remote-viewer")
 }
 
+/// Escape a string value according to the GLib `GKeyFile` specification so
+/// `remote-viewer` parses the exact value and cannot be injected with new keys or groups.
+fn escape_keyfile_value(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    let mut leading = true;
+    for ch in value.chars() {
+        match ch {
+            ' ' if leading => escaped.push_str("\\s"),
+            '\t' => {
+                leading = false;
+                escaped.push_str("\\t");
+            }
+            '\n' => {
+                leading = false;
+                escaped.push_str("\\n");
+            }
+            '\r' => {
+                leading = false;
+                escaped.push_str("\\r");
+            }
+            '\\' => {
+                leading = false;
+                escaped.push_str("\\\\");
+            }
+            other => {
+                leading = false;
+                escaped.push(other);
+            }
+        }
+    }
+    escaped
+}
+
 fn spice_connection_data(conn: &Connection, password: &str) -> String {
-    // GKeyFile escapes newlines, backslashes and leading spaces in each value.
-    let settings = gtk::glib::KeyFile::new();
-    settings.set_string("virt-viewer", "type", "spice");
-    settings.set_string(
-        "virt-viewer",
-        "host",
-        conn.host.trim().trim_matches(['[', ']']),
-    );
-    settings.set_integer("virt-viewer", "port", i32::from(conn.resolve_port()));
-    settings.set_string("virt-viewer", "password", password);
-    settings.to_data().to_string()
+    let host = conn.host.trim().trim_matches(['[', ']']);
+    format!(
+        "[virt-viewer]\ntype=spice\nhost={}\nport={}\npassword={}\n",
+        escape_keyfile_value(host),
+        conn.resolve_port(),
+        escape_keyfile_value(password),
+    )
 }
 
 fn spice_command(conn: &Connection, has_password: bool, binary: &str) -> Command {
@@ -714,6 +966,7 @@ mod tests {
     use super::*;
     use crate::models::Protocol;
 
+    #[cfg(unix)]
     #[test]
     fn spice_credentials_are_escaped_and_sent_only_through_stdin() {
         use std::os::unix::fs::PermissionsExt;
@@ -741,22 +994,47 @@ mod tests {
             .wait_with_output()
             .unwrap();
         assert!(output.status.success());
-        let settings = gtk::glib::KeyFile::new();
-        settings
-            .load_from_data(
-                std::str::from_utf8(&output.stdout).unwrap(),
-                gtk::glib::KeyFileFlags::NONE,
-            )
-            .unwrap();
-        assert_eq!(
-            settings.string("virt-viewer", "password").unwrap(),
-            password
-        );
-        assert_eq!(
-            settings.string("virt-viewer", "host").unwrap(),
-            "2001:db8::1"
-        );
-        assert_eq!(settings.integer("virt-viewer", "port").unwrap(), 5901);
+        let stdout = std::str::from_utf8(&output.stdout).unwrap();
+        let mut section = String::new();
+        let mut parsed = std::collections::HashMap::new();
+        for line in stdout.lines() {
+            if let Some(s) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                section = s.to_string();
+            } else if let Some((k, v)) = line.split_once('=') {
+                assert_eq!(section, "virt-viewer");
+                let prev = parsed.insert(k.to_string(), unescape_keyfile_value(v));
+                assert!(prev.is_none(), "Duplicate key injected: {}", k);
+            }
+        }
+        assert_eq!(parsed.get("type").map(String::as_str), Some("spice"));
+        assert_eq!(parsed.get("password").map(String::as_str), Some(password));
+        assert_eq!(parsed.get("host").map(String::as_str), Some("2001:db8::1"));
+        assert_eq!(parsed.get("port").map(String::as_str), Some("5901"));
+    }
+
+    #[cfg(unix)]
+    fn unescape_keyfile_value(value: &str) -> String {
+        let mut out = String::with_capacity(value.len());
+        let mut chars = value.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('s') => out.push(' '),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
     }
 
     #[test]
@@ -964,6 +1242,7 @@ mod tests {
         assert!(args.contains(&"/v:[2001:db8::1]:3389".to_string()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn vnc_viewer_can_reopen_its_anonymous_password_file() {
         if find_binary_in_path("vncpasswd").is_none() {
@@ -987,6 +1266,7 @@ mod tests {
 
     #[test]
     fn test_detect_terminal_emulator_candidates_list() {
+        #[cfg(unix)]
         assert_eq!(
             TERMINAL_CANDIDATES,
             &[
@@ -998,6 +1278,18 @@ mod tests {
                 "foot",
                 "wezterm",
                 "xterm"
+            ]
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            TERMINAL_CANDIDATES,
+            &[
+                "wt.exe",
+                "alacritty.exe",
+                "wezterm.exe",
+                "ssh.exe",
+                "pwsh.exe",
+                "powershell.exe"
             ]
         );
     }
@@ -1031,6 +1323,7 @@ mod tests {
         assert!(args.contains(&"192.168.1.100::5900".to_string()));
     }
 
+    #[cfg(unix)]
     fn shim(dir: &std::path::Path, script: &str) -> String {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join("ssh");
@@ -1078,6 +1371,7 @@ mod tests {
         assert_eq!(build_vnc_args(&conn).last().unwrap(), "[2001:db8::1]::80");
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn rdp_proxy_keeps_the_original_server_and_certificate_policy() {
         let mut conn = Connection::new_with_protocol(Protocol::Rdp);
@@ -1094,5 +1388,60 @@ mod tests {
                 proxy_port
             ))));
         }
+    }
+
+    #[test]
+    fn rdp_microsoft_account_domain_combines_into_username() {
+        let mut conn = Connection::new_with_protocol(Protocol::Rdp);
+        conn.host = "192.168.50.5".into();
+        conn.username = "alice@outlook.com".into();
+        conn.advanced_settings.rdp_domain = "MicrosoftAccount".into();
+
+        let args = build_rdp_args(&conn, None);
+        assert!(args.contains(&"/u:MicrosoftAccount\\alice@outlook.com".to_string()));
+        assert!(!args.iter().any(|a| a.starts_with("/d:")));
+    }
+
+    #[test]
+    fn mstsc_rdp_content_uses_tunnel_port_when_present() {
+        let mut conn = Connection::new_with_protocol(Protocol::Rdp);
+        conn.host = "10.0.0.50".into();
+        conn.port = 3389;
+        conn.username = "admin".into();
+        conn.advanced_settings.rdp_domain = "CORP".into();
+
+        let direct = build_mstsc_rdp_content(&conn, None);
+        assert!(direct.contains("full address:s:10.0.0.50:3389"));
+        assert!(direct.contains("domain:s:CORP"));
+
+        let tunnelled = build_mstsc_rdp_content(&conn, Some(54321));
+        assert!(tunnelled.contains("full address:s:127.0.0.1:54321"));
+    }
+
+    #[test]
+    fn windows_terminal_commands_build_expected_args() {
+        let mut conn = Connection::new_with_protocol(Protocol::Ssh);
+        conn.host = "server.example.com".into();
+        conn.username = "ops".into();
+
+        let wt = build_terminal_command("wt.exe", &conn, None);
+        let wt_args: Vec<_> = wt
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(wt_args[0], "new-tab");
+        assert_eq!(wt_args[1], "--");
+        assert_eq!(wt_args[2], "ssh");
+
+        let direct_ssh = build_terminal_command("ssh.exe", &conn, None);
+        let ssh_args: Vec<_> = direct_ssh
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(ssh_args.first().map(String::as_str), Some("--"));
+        assert_eq!(
+            ssh_args.last().map(String::as_str),
+            Some("ops@server.example.com")
+        );
     }
 }

@@ -1,50 +1,25 @@
-use gtk::prelude::*;
-use libadwaita as adw;
-use libadwaita::prelude::*;
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::collections::HashMap;
 
-use super::window::AppWindowState;
+use iced::alignment::Vertical;
+use iced::widget::{
+    button, column, container, mouse_area, row, rule, scrollable, space, text, text_input,
+};
+use iced::{Element, Length, Theme};
+
 use crate::models::{Connection, Protocol};
 use crate::prober::HostStatus;
+use crate::ui::components::{active_badge, failed_badge, status_dot};
+use crate::ui::icons::{colored_icon, icon, muted_icon, IconKind};
+use crate::ui::session::{ActiveSession, FailedSession, PendingTunnel};
+use crate::ui::theme::{self, VerColors};
 
-pub const STATUS_DOT_CSS: &str = "
-.status-dot {
-    min-width: 8px;
-    min-height: 8px;
-    border-radius: 9999px;
-    margin-right: 6px;
-}
-.status-online {
-    background-color: #2ec27e;
-}
-.status-offline {
-    background-color: #e01b24;
-}
-.status-probing {
-    background-color: #f6d32d;
-}
-.status-unknown {
-    background-color: #9a9996;
-}
-row:not(:hover):not(:selected) .pin-button.unpinned {
-    opacity: 0;
-}
-";
-
-/// Header shown above pinned connections, which are listed before all groups.
 pub const PINNED_SECTION: &str = "Pinned";
 
-/// Sidebar section of a connection: pinned connections share one section ahead of the groups.
-fn section_of(conn: &Connection) -> (bool, &str) {
-    if conn.pinned {
-        (true, PINNED_SECTION)
-    } else {
-        (false, conn.group.as_str())
-    }
+pub fn search_input_id() -> iced::widget::Id {
+    iced::widget::Id::new("ver_sidebar_search")
 }
 
-/// Sidebar order: pinned connections first, then groups, then names, ignoring case.
+/// Sort pinned connections first, then by group, then by name, then by ID.
 pub fn compare_connections(a: &Connection, b: &Connection) -> std::cmp::Ordering {
     b.pinned
         .cmp(&a.pinned)
@@ -52,348 +27,269 @@ pub fn compare_connections(a: &Connection, b: &Connection) -> std::cmp::Ordering
             if a.pinned {
                 std::cmp::Ordering::Equal
             } else {
-                a.group.to_lowercase().cmp(&b.group.to_lowercase())
+                a.effective_group()
+                    .to_lowercase()
+                    .cmp(&b.effective_group().to_lowercase())
             }
         })
         .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        .then_with(|| a.id.cmp(&b.id))
 }
 
-fn apply_pin_state(button: &gtk::Button, pinned: bool) {
-    if pinned {
-        button.set_icon_name("starred-symbolic");
-        button.set_tooltip_text(Some("Unpin (Ctrl+P)"));
-        button.remove_css_class("unpinned");
+pub fn section_title(conn: &Connection) -> &str {
+    if conn.pinned {
+        PINNED_SECTION
     } else {
-        button.set_icon_name("non-starred-symbolic");
-        button.set_tooltip_text(Some("Pin to Top (Ctrl+P)"));
-        button.add_css_class("unpinned");
+        conn.effective_group()
     }
 }
 
-pub fn protocol_icon_name(proto: Protocol) -> &'static str {
-    match proto {
-        Protocol::Rdp | Protocol::Xrdp => "video-display-symbolic",
-        Protocol::Vnc => "computer-symbolic",
-        Protocol::Ssh => "utilities-terminal-symbolic",
-        Protocol::Spice => "video-display-symbolic",
-    }
+pub fn protocol_icon_kind(proto: Protocol) -> IconKind {
+    IconKind::for_protocol(proto)
 }
 
-pub fn update_connection_row(row: &gtk::ListBoxRow, conn: &Connection) {
-    if let Some(child) = row.child() {
-        if let Ok(action_row) = child.downcast::<adw::ActionRow>() {
-            action_row.set_title(&conn.name);
-            let subtitle = if conn.username.is_empty() {
-                conn.host.clone()
-            } else {
-                format!("{}@{}", conn.username, conn.host)
-            };
-            action_row.set_subtitle(&subtitle);
-
-            let action_row = action_row.upcast::<gtk::Widget>();
-            if let Some(icon) = find_named_child(&action_row, "protocol_icon") {
-                if let Ok(img) = icon.downcast::<gtk::Image>() {
-                    img.set_icon_name(Some(protocol_icon_name(conn.protocol)));
-                }
-            }
-            if let Some(button) = find_named_child(&action_row, "pin_button") {
-                if let Ok(button) = button.downcast::<gtk::Button>() {
-                    apply_pin_state(&button, conn.pinned);
-                }
-            }
-        }
-    }
-}
-
-fn find_named_child(widget: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
-    if widget.widget_name() == name {
-        return Some(widget.clone());
-    }
-    let mut child = widget.first_child();
-    while let Some(c) = child {
-        if let Some(found) = find_named_child(&c, name) {
-            return Some(found);
-        }
-        child = c.next_sibling();
-    }
-    None
-}
-
-pub fn create_connection_row(
-    conn: &Connection,
-    state: Rc<RefCell<AppWindowState>>,
-) -> gtk::ListBoxRow {
-    let row = gtk::ListBoxRow::new();
-    row.set_widget_name(&conn.id);
-
-    let icon_name = protocol_icon_name(conn.protocol);
-
-    let subtitle = if conn.username.is_empty() {
-        conn.host.clone()
-    } else {
-        format!("{}@{}", conn.username, conn.host)
-    };
-
-    let action_row = adw::ActionRow::builder()
-        .title(&conn.name)
-        .subtitle(subtitle)
-        .use_markup(false)
-        .build();
-
-    // Prefix container with Status Dot and Protocol Icon
-    let prefix_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    prefix_box.set_valign(gtk::Align::Center);
-
-    let status_dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    status_dot.set_valign(gtk::Align::Center);
-    status_dot.set_widget_name("status_dot");
-
-    let current_status = state
-        .borrow()
-        .host_statuses
-        .get(&conn.id)
-        .cloned()
-        .unwrap_or(HostStatus::Unknown);
-
-    status_dot.set_css_classes(&["status-dot", current_status.status_css_class()]);
-    status_dot.set_tooltip_text(Some(&current_status.description()));
-
-    let icon = gtk::Image::from_icon_name(icon_name);
-    icon.set_widget_name("protocol_icon");
-
-    prefix_box.append(&status_dot);
-    prefix_box.append(&icon);
-    action_row.add_prefix(&prefix_box);
-
-    let active_badge = gtk::Label::builder()
-        .label("Active")
-        .css_classes(vec!["success", "pill", "caption"])
-        .valign(gtk::Align::Center)
-        .visible(false)
-        .build();
-    active_badge.set_widget_name("active_badge");
-    action_row.add_suffix(&active_badge);
-
-    // Toggles through the window's `win.toggle-pin` action, which saves the change.
-    let pin_button = gtk::Button::builder()
-        .css_classes(vec!["flat", "circular", "pin-button"])
-        .valign(gtk::Align::Center)
-        .action_name("win.toggle-pin")
-        .action_target(&conn.id.to_variant())
-        .build();
-    pin_button.set_widget_name("pin_button");
-    apply_pin_state(&pin_button, conn.pinned);
-    action_row.add_suffix(&pin_button);
-
-    row.set_child(Some(&action_row));
-    row
-}
-
-pub fn setup_group_headers(list_box: &gtk::ListBox, state: Rc<RefCell<AppWindowState>>) {
-    list_box.set_header_func(move |row, before| {
-        let st = state.borrow();
-        let conn = st
-            .connections
-            .iter()
-            .find(|c| c.id == row.widget_name().as_str());
-        let before_conn = before.and_then(|b| {
-            st.connections
-                .iter()
-                .find(|c| c.id == b.widget_name().as_str())
-                .cloned()
-        });
-
-        let current_section = conn.map(section_of).unwrap_or((false, "Default"));
-        let prev_section = before_conn.as_ref().map(section_of);
-
-        if prev_section != Some(current_section) {
-            let label = gtk::Label::builder()
-                .label(current_section.1)
-                .xalign(0.0)
-                .css_classes(vec!["heading", "dim-label"])
-                .margin_top(12)
-                .margin_bottom(4)
-                .margin_start(12)
-                .margin_end(12)
-                .build();
-            row.set_header(Some(&label));
-        } else {
-            row.set_header(None::<&gtk::Widget>);
-        }
-    });
-}
-
-pub fn setup_sorting(list_box: &gtk::ListBox, state: Rc<RefCell<AppWindowState>>) {
-    list_box.set_sort_func(move |row1, row2| {
-        let st = state.borrow();
-        let c1 = st
-            .connections
-            .iter()
-            .find(|c| c.id == row1.widget_name().as_str());
-        let c2 = st
-            .connections
-            .iter()
-            .find(|c| c.id == row2.widget_name().as_str());
-
-        match (c1, c2) {
-            (Some(a), Some(b)) => compare_connections(a, b).into(),
-            _ => std::cmp::Ordering::Equal.into(),
-        }
-    });
-}
-
-pub fn setup_filtering(
-    list_box: &gtk::ListBox,
-    search_entry: &gtk::SearchEntry,
-    state: Rc<RefCell<AppWindowState>>,
-) {
-    let state_for_filter = state.clone();
-    list_box.set_filter_func(move |row| {
-        let st = state_for_filter.borrow();
-        let query = st.search_query.trim().to_lowercase();
-        if query.is_empty() {
-            return true;
-        }
-
-        if let Some(c) = st
-            .connections
-            .iter()
-            .find(|c| c.id == row.widget_name().as_str())
-        {
-            c.name.to_lowercase().contains(&query)
-                || c.host.to_lowercase().contains(&query)
-                || c.group.to_lowercase().contains(&query)
-                || c.username.to_lowercase().contains(&query)
-                || c.protocol.as_str().contains(&query)
-        } else {
-            false
-        }
-    });
-
-    let list_box_clone = list_box.clone();
-    search_entry.connect_search_changed(move |entry| {
-        state.borrow_mut().search_query = entry.text().to_string();
-        list_box_clone.invalidate_filter();
-        list_box_clone.invalidate_headers();
-    });
-}
-
-/// The sidebar row for a connection ID, if one exists.
-pub fn find_row(list_box: &gtk::ListBox, conn_id: &str) -> Option<gtk::ListBoxRow> {
-    let mut child_opt = list_box.first_child();
-    while let Some(child) = child_opt {
-        if let Ok(row) = child.clone().downcast::<gtk::ListBoxRow>() {
-            if row.widget_name() == conn_id {
-                return Some(row);
-            }
-        }
-        child_opt = child.next_sibling();
-    }
-    None
-}
-
-pub fn find_and_set_badge(widget: &gtk::Widget, is_active: bool) -> bool {
-    if widget.widget_name() == "active_badge" {
-        widget.set_visible(is_active);
+pub fn matches_query(conn: &Connection, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
         return true;
     }
-    let mut child = widget.first_child();
-    while let Some(c) = child {
-        if find_and_set_badge(&c, is_active) {
-            return true;
-        }
-        child = c.next_sibling();
-    }
-    false
+    conn.name.to_lowercase().contains(&q)
+        || conn.host.to_lowercase().contains(&q)
+        || conn.effective_group().to_lowercase().contains(&q)
+        || conn.protocol.as_str().to_lowercase().contains(&q)
+        || conn.username.to_lowercase().contains(&q)
 }
 
-pub fn set_row_active_badge(list_box: &gtk::ListBox, conn_id: &str, is_active: bool) {
-    let mut child_opt = list_box.first_child();
-    while let Some(child) = child_opt {
-        if let Ok(row) = child.clone().downcast::<gtk::ListBoxRow>() {
-            if row.widget_name() == conn_id {
-                let mut next_w = row.first_child();
-                while let Some(w) = next_w {
-                    if find_and_set_badge(&w, is_active) {
-                        return;
-                    }
-                    next_w = w.next_sibling();
+#[derive(Debug, Clone)]
+pub enum SidebarMessage {
+    SearchChanged(String),
+    ClearSearch,
+    Select(String),
+    Connect(String),
+    TogglePin(String),
+    NewConnection,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn view<'a>(
+    connections: &'a [Connection],
+    selected_id: Option<&'a str>,
+    search_query: &'a str,
+    host_statuses: &'a HashMap<String, HostStatus>,
+    active_sessions: &'a HashMap<String, ActiveSession>,
+    failed_sessions: &'a HashMap<String, FailedSession>,
+    pending_tunnels: &'a HashMap<String, PendingTunnel>,
+) -> Element<'a, SidebarMessage> {
+    let mut visible: Vec<&Connection> = connections
+        .iter()
+        .filter(|c| matches_query(c, search_query))
+        .collect();
+    visible.sort_by(|a, b| compare_connections(a, b));
+
+    let search_bar = row![
+        text_input("Search connections (Ctrl+F)...", search_query)
+            .id(search_input_id())
+            .on_input(SidebarMessage::SearchChanged)
+            .padding([7, 10])
+            .size(13)
+            .width(Length::Fill)
+            .style(theme::input_style),
+        if !search_query.is_empty() {
+            Element::from(
+                button(muted_icon(IconKind::Close, 13.0))
+                    .on_press(SidebarMessage::ClearSearch)
+                    .padding([6, 8])
+                    .style(theme::ghost_button),
+            )
+        } else {
+            Element::from(space().width(Length::Fixed(0.0)))
+        }
+    ]
+    .spacing(4)
+    .align_y(Vertical::Center);
+
+    let list_content: Element<'a, SidebarMessage> = if visible.is_empty() {
+        let msg = if connections.is_empty() {
+            "No connections yet.\nClick + or press Ctrl+N to add one."
+        } else {
+            "No connections match your search."
+        };
+        container(text(msg).size(13).style(|t: &Theme| text::Style {
+            color: Some(VerColors::from_theme(t).text_muted),
+        }))
+        .padding(20)
+        .width(Length::Fill)
+        .into()
+    } else {
+        let mut items = column![].spacing(4).padding([4, 8]);
+        let mut current_section: Option<&str> = None;
+
+        for conn in visible {
+            let section = section_title(conn);
+            if current_section != Some(section) {
+                if current_section.is_some() {
+                    items = items.push(space().height(Length::Fixed(6.0)));
                 }
-                break;
-            }
-        }
-        child_opt = child.next_sibling();
-    }
-}
-
-pub fn find_and_set_status_dot(widget: &gtk::Widget, status: &HostStatus) -> bool {
-    if widget.widget_name() == "status_dot" {
-        if let Ok(b) = widget.clone().downcast::<gtk::Box>() {
-            b.set_css_classes(&["status-dot", status.status_css_class()]);
-            b.set_tooltip_text(Some(&status.description()));
-            return true;
-        }
-    }
-    let mut child = widget.first_child();
-    while let Some(c) = child {
-        if find_and_set_status_dot(&c, status) {
-            return true;
-        }
-        child = c.next_sibling();
-    }
-    false
-}
-
-pub fn set_row_status_dot(list_box: &gtk::ListBox, conn_id: &str, status: &HostStatus) {
-    let mut child_opt = list_box.first_child();
-    while let Some(child) = child_opt {
-        if let Ok(row) = child.clone().downcast::<gtk::ListBoxRow>() {
-            if row.widget_name() == conn_id {
-                let mut next_w = row.first_child();
-                while let Some(w) = next_w {
-                    if find_and_set_status_dot(&w, status) {
-                        return;
+                let header = container(text(section.to_uppercase()).size(11).style(|t: &Theme| {
+                    text::Style {
+                        color: Some(VerColors::from_theme(t).text_muted),
                     }
-                    next_w = w.next_sibling();
-                }
-                break;
+                }))
+                .padding([4, 8]);
+                items = items.push(header);
+                current_section = Some(section);
             }
+
+            let is_selected = selected_id == Some(conn.id.as_str());
+            let is_active = active_sessions.contains_key(&conn.id);
+            let is_failed = failed_sessions.contains_key(&conn.id);
+            let is_pending = pending_tunnels.contains_key(&conn.id);
+            let status = host_statuses.get(&conn.id).unwrap_or(&HostStatus::Unknown);
+
+            let subtitle = if conn.host.is_empty() {
+                conn.protocol.as_str().to_string()
+            } else {
+                format!(
+                    "{} · {}:{}",
+                    conn.protocol.as_str(),
+                    conn.host,
+                    conn.resolve_port()
+                )
+            };
+
+            let display_name = if conn.name.trim().is_empty() {
+                "Untitled Connection".to_string()
+            } else {
+                conn.name.clone()
+            };
+
+            let mut row_line = row![
+                icon(protocol_icon_kind(conn.protocol), 17.0),
+                column![
+                    text(display_name).size(13),
+                    text(subtitle).size(11).style(|t: &Theme| text::Style {
+                        color: Some(VerColors::from_theme(t).text_muted),
+                    }),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+            ]
+            .spacing(10)
+            .align_y(Vertical::Center);
+
+            if is_active {
+                row_line = row_line.push(active_badge());
+            } else if is_pending {
+                row_line = row_line.push(text("Tunnel…").size(10).style(|t: &Theme| text::Style {
+                    color: Some(VerColors::from_theme(t).warning),
+                }));
+            } else if is_failed {
+                row_line = row_line.push(failed_badge());
+            }
+
+            if conn.pinned {
+                row_line = row_line.push(colored_icon(
+                    IconKind::Pin,
+                    12.0,
+                    iced::Color::from_rgb8(0xF5, 0xC2, 0x11),
+                ));
+            }
+
+            row_line = row_line.push(status_dot(status));
+
+            let row_btn = mouse_area(
+                button(row_line)
+                    .on_press(SidebarMessage::Select(conn.id.clone()))
+                    .padding([8, 10])
+                    .width(Length::Fill)
+                    .style(theme::sidebar_row_button(is_selected)),
+            )
+            .on_double_click(SidebarMessage::Connect(conn.id.clone()));
+
+            items = items.push(row_btn);
         }
-        child_opt = child.next_sibling();
-    }
+
+        scrollable(items).height(Length::Fill).into()
+    };
+
+    let footer = container(
+        row![
+            text(format!(
+                "{} connection{}",
+                connections.len(),
+                if connections.len() == 1 { "" } else { "s" }
+            ))
+            .size(11)
+            .style(|t: &Theme| text::Style {
+                color: Some(VerColors::from_theme(t).text_muted),
+            }),
+            space::horizontal(),
+            button(
+                row![icon(IconKind::Plus, 13.0), text("New").size(12)]
+                    .spacing(4)
+                    .align_y(Vertical::Center)
+            )
+            .on_press(SidebarMessage::NewConnection)
+            .padding([5, 10])
+            .style(theme::secondary_button),
+        ]
+        .align_y(Vertical::Center),
+    )
+    .padding([8, 12]);
+
+    container(
+        column![
+            container(search_bar).padding([10, 10]),
+            rule::horizontal(1),
+            list_content,
+            rule::horizontal(1),
+            footer,
+        ]
+        .height(Length::Fill),
+    )
+    .width(Length::Fixed(290.0))
+    .height(Length::Fill)
+    .style(theme::sidebar_container)
+    .into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn conn(name: &str, group: &str, pinned: bool) -> Connection {
-        Connection {
-            name: name.into(),
-            group: group.into(),
-            pinned,
-            ..Default::default()
-        }
-    }
-
     #[test]
-    fn pinned_connections_sort_first_by_name_across_groups() {
-        let mut list = [
-            conn("b", "Alpha", false),
-            conn("z", "Zulu", true),
-            conn("a", "Beta", false),
-            conn("C", "Alpha", true),
-        ];
+    fn compare_connections_orders_pinned_then_group_then_name() {
+        let mut pinned = Connection::new_with_protocol(Protocol::Ssh);
+        pinned.name = "Zeta".into();
+        pinned.group = "ZZZ".into();
+        pinned.pinned = true;
+
+        let mut alpha = Connection::new_with_protocol(Protocol::Rdp);
+        alpha.name = "Alpha".into();
+        alpha.group = "Prod".into();
+
+        let mut beta = Connection::new_with_protocol(Protocol::Vnc);
+        beta.name = "Beta".into();
+        beta.group = "Dev".into();
+
+        let mut list = [alpha, pinned, beta];
         list.sort_by(compare_connections);
-        let names: Vec<&str> = list.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, ["C", "z", "b", "a"]);
+        assert_eq!(list[0].name, "Zeta");
+        assert_eq!(list[1].name, "Beta");
+        assert_eq!(list[2].name, "Alpha");
     }
 
     #[test]
-    fn pinned_section_differs_from_a_group_named_pinned() {
-        assert_ne!(
-            section_of(&conn("a", PINNED_SECTION, true)),
-            section_of(&conn("b", PINNED_SECTION, false))
-        );
+    fn matches_query_checks_name_host_group_and_protocol() {
+        let mut conn = Connection::new_with_protocol(Protocol::Ssh);
+        conn.name = "Bastion".into();
+        conn.host = "10.20.30.40".into();
+        conn.group = "Infrastructure".into();
+
+        assert!(matches_query(&conn, "bast"));
+        assert!(matches_query(&conn, "10.20"));
+        assert!(matches_query(&conn, "infra"));
+        assert!(matches_query(&conn, "ssh"));
+        assert!(!matches_query(&conn, "rdp"));
     }
 }

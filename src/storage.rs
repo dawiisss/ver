@@ -9,13 +9,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::models::{sanitize_connections, AppConfig, Connection};
 
-/// Returns the configuration directory path (~/.config/ver).
+/// Returns the configuration directory path (`~/.config/ver` on Linux, `%APPDATA%\ver` on Windows).
 pub fn get_config_dir() -> Result<PathBuf> {
     if let Some(config_base) = dirs::config_dir() {
         Ok(config_base.join("ver"))
-    } else {
-        let home = std::env::var("HOME").context("HOME environment variable not set")?;
+    } else if let Ok(appdata) = std::env::var("APPDATA") {
+        Ok(PathBuf::from(appdata).join("ver"))
+    } else if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
         Ok(PathBuf::from(home).join(".config").join("ver"))
+    } else {
+        anyhow::bail!("Could not determine configuration directory (HOME/APPDATA unset)")
     }
 }
 
@@ -474,6 +477,7 @@ mod tests {
         assert!(save_config_to_path(&config_path, &AppConfig::default()).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn failed_directory_lookup_protects_both_files_on_a_later_save() {
         use std::os::unix::fs::PermissionsExt;
@@ -499,6 +503,7 @@ mod tests {
         assert_eq!(fs::read(&config).unwrap(), br#"{"theme":"dark"}"#);
     }
 
+    #[cfg(unix)]
     #[test]
     fn corrupt_file_that_cannot_be_backed_up_is_never_overwritten() {
         use std::os::unix::fs::PermissionsExt;

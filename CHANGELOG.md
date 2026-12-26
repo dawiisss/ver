@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-26
+
+### Changed
+- **Migrated UI from GTK4 + Libadwaita to Iced 0.14 (`iced_aw` 0.14)**: Rebuilt the entire frontend in pure Rust using Iced's Elm architecture with native Tokio integration, reactive rendering, bundled SVG icons, and zero GTK/GLib/Libadwaita dependencies.
+- **Custom Frameless CSD Header Bar**: Replaced the OS window titlebar with a draggable client-side header bar featuring Minimize, Maximize/Restore, and Hide-to-Tray/Close controls plus frameless edge resize handles.
+- **Daemon Mode for Wayland Close-to-Tray**: Switched to `iced::daemon` so pressing Close genuinely hides the window on Wayland while keeping background sessions, SSH tunnels, and the system tray alive.
+- **Cross-Platform Network Discovery**: Replaced raw `unsafe libc::getifaddrs` with safe cross-platform `if-addrs` interface enumeration across Linux and Windows.
+- **Simplified Linux Packaging & CI**: Dropped `libgtk-4`, `libadwaita-1`, and `xvfb` from CI workflows and `.deb` / Arch `pacman` packaging scripts.
+
+### Added
+- **Full Windows Support**:
+  - **Windows Credential Manager** backend (`keyring`) for secure password storage.
+  - **Native Windows System Tray** (`tray-icon`) with left-click restore, pinned launches, and Recent submenu.
+  - **Windows Protocol Launchers**: Native `mstsc.exe` (via password-free temporary `.rdp` profiles with SSH tunnel support) plus automatic `wfreerdp` `/from-stdin:force` support when installed; `wt.exe` / Alacritty / WezTerm / PowerShell / built-in `ssh.exe` for SSH; `vncviewer.exe` + `vncpasswd.exe` for VNC; `remote-viewer.exe` for SPICE.
+  - **Windows SSH Tunnels**: Loopback TCP forwarding (`ssh.exe -N -L`) without Unix `ControlMaster` sockets.
+  - **Embedded Windows Icon & Resources**: Multi-resolution `.ico` embedded into `ver.exe` via `build.rs` (`winresource`), with `windows_subsystem = "windows"` on release builds.
+  - **Windows CI & Release Packaging**: Added `windows-latest` GitHub Actions CI testing and portable `ver-windows-x86_64-<tag>.zip` release artifacts.
+- **In-App Connection Failure Diagnostics & Changed-Certificate Handling**: Preserves full stdout/stderr and exit codes on failed sessions with Copy Log, Retry, and a dedicated **Host Certificate Changed** review card featuring a safely validated **Trust New Certificate & Retry** button.
+- **Interactive RDP Credentials Modal**: Prompts for Username, Domain, and Password (with opt-in save to connection & keyring) when launching an RDP/XRDP connection without a stored password.
+- **UI/UX Enhancements**: Double-click sidebar rows to connect, `Up`/`Down` keyboard navigation, `Ctrl+S` quick save with highlighted dirty-Save indicator, reachability status dot hover tooltips, selective multi-select JSON export checklist, Quick Connect recent-connection shortcuts, and automated 30-second post-Wake-on-LAN online polling.
+
+### Fixed
+- **FreeRDP 3 Microsoft Account Authentication**: Automatically combines `Domain = MicrosoftAccount` with `@`-formatted usernames into `/u:MicrosoftAccount\<email>` (omitting `/d:`) so Windows NLA accepts Microsoft account logins cleanly.
+- **SPICE & Tray GTK Decoupling**: Replaced `gtk::glib::KeyFile` with a pure-Rust GKeyFile-spec INI escaper and replaced `gdk_pixbuf` with `png` decoding.
+
 ## [1.6.1] - 2026-12-03
 
 ### Security

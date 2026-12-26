@@ -1,12 +1,12 @@
 # VER - Very Easy Remote Manager
 
-[![Rust](https://img.shields.io/badge/Rust-1.75+-orange.svg?style=flat-square&logo=rust)](https://www.rust-lang.org)
-[![GTK4](https://img.shields.io/badge/GTK-4.0-blue.svg?style=flat-square&logo=gtk)](https://www.gtk.org)
-[![Libadwaita](https://img.shields.io/badge/Libadwaita-1.4+-purple.svg?style=flat-square&logo=gnome)](https://gnome.pages.gitlab.gnome.org/libadwaita/)
+[![Rust](https://img.shields.io/badge/Rust-1.85+-orange.svg?style=flat-square&logo=rust)](https://www.rust-lang.org)
+[![Iced](https://img.shields.io/badge/Iced-0.14-blue.svg?style=flat-square)](https://iced.rs)
+[![Platforms](https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows-purple.svg?style=flat-square)](https://github.com/dawiisss/ver/releases/latest)
 [![Release](https://img.shields.io/github/v/release/dawiisss/ver?style=flat-square&color=success)](https://github.com/dawiisss/ver/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](https://opensource.org/licenses/MIT)
 
-**VER (Very Easy Remote Manager)** is a modern, lightweight, and native Linux Remote Connection Manager built from the ground up in **Rust**, **GTK4**, and **Libadwaita**. Engineered for efficiency with a minimal memory footprint (typically ~25 MB RAM) and near-instant startup, it provides a fast, secure, and intuitive interface for organizing, discovering, and connecting to remote infrastructure via **RDP**, **XRDP**, **VNC**, **SSH**, and **SPICE**.
+**VER (Very Easy Remote Manager)** is a modern, lightweight, cross-platform (**Linux & Windows**) Remote Connection Manager built from the ground up in pure **Rust** and **Iced**. Engineered for efficiency with a minimal memory footprint, single-binary distribution, and near-instant startup, it provides a fast, secure, and intuitive interface for organizing, discovering, and connecting to remote infrastructure via **RDP**, **XRDP**, **VNC**, **SSH**, and **SPICE**.
 
 ---
 
@@ -91,10 +91,10 @@ wget -qO- https://raw.githubusercontent.com/dawiisss/ver/main/install.sh | bash
 * **One-Click Import**: Quickly add discovered network machines directly into your connection inventory, immediately removing them from the discovered section.
 
 ### Multi-Protocol Support
-* **RDP & XRDP**: Powered by `xfreerdp3` with support for dynamic resolution, multimon, audio redirection, clipboard sharing, gateway servers, shared folders, security protocol negotiation (NLA, TLS, RDP, ExtNLA), and certificate verification policies (TOFU, Strict Deny, Ignore).
-* **VNC**: Seamless integration with `vncviewer` with automated credential passing and color level selection.
+* **RDP & XRDP**: Powered by `xfreerdp3` on Linux (with in-app changed-certificate verification, interactive credential prompt, dynamic resolution, multimon, audio redirection, clipboard sharing, gateway servers, shared folders, security protocol negotiation, and certificate policies) and native `mstsc.exe` (or `wfreerdp` when installed) on Windows.
+* **VNC**: Seamless integration with TigerVNC (`vncviewer` / `vncviewer.exe`) with automated credential passing and color level selection.
 * **SPICE**: Hypervisor and VM streaming via `remote-viewer`, with saved credentials passed through its [stdin connection settings interface](https://gitlab.com/virt-viewer/virt-viewer/-/raw/master/man/remote-viewer.pod). Passwords are excluded from command arguments and the child environment.
-* **SSH**: Direct launch into your favorite desktop terminal emulator (`ptyxis`, `kgx`, `gnome-terminal`, `konsole`, `alacritty`, `foot`, `wezterm`, `xterm`) with custom private key identity paths (`-i`).
+* **SSH**: Direct launch into your favorite terminal emulator (`ptyxis`, `kgx`, `gnome-terminal`, `konsole`, `alacritty`, `foot`, `wezterm`, `xterm` on Linux; Windows Terminal `wt.exe`, Alacritty, WezTerm, PowerShell, or built-in `ssh.exe` on Windows) with custom private key identity paths (`-i`).
 
 ### SSH Jump Hosts, Port Forwards & Tunnels
 * **Jump Hosts**: Reach SSH hosts through one or more bastions (`user@bastion:22`, comma separated), passed to `ssh -J`. Jump hosts authenticate with your `~/.ssh/config` and ssh-agent.
@@ -105,7 +105,7 @@ wget -qO- https://raw.githubusercontent.com/dawiisss/ver/main/install.sh | bash
 
 ### Enterprise-Grade Security
 * **RDP Stdin Credential Hardening**: Passwords are piped over standard input via `xfreerdp3 /from-stdin:force`, eliminating credential exposure in `/proc/<pid>/cmdline` and process monitoring utilities (`ps`, `top`).
-* **Secret Service Keyring Integration**: Store connection passwords in your native system keyring (`gnome-keyring`, `kwallet`, `keepassxc`) via the Freedesktop Secret Service API (`oo7`). Requests run asynchronously with a 30-second timeout. Failed password writes and deletions are reported, and failed initialization can be retried. TigerVNC receives the obfuscated password through an anonymous Linux file descriptor that stays available for reconnects.
+* **Native Credential Storage**: Store connection passwords in your OS keyring — Freedesktop Secret Service (`gnome-keyring`, `kwallet`, `keepassxc` via `oo7`) on Linux, and **Windows Credential Manager** (`keyring`) on Windows. Requests run asynchronously with a 30-second timeout. TigerVNC on Linux receives the obfuscated password through an anonymous `memfd` descriptor.
 * **Configuration Hardening**: Strict `0700` Unix directory permissions on all user configuration paths (`~/.config/ver`).
 * **Safe Process Group Signaling**: Process group signal termination (`-(pid as i32)`) with PID validity and liveness guards ensures child shells, SSH sessions, and terminal wrappers exit cleanly without orphan processes or accidental self-termination.
 * **Corrupt File Auto-Recovery & User Alerting**: Automatic timestamped backup creation for non-UTF8 or malformed configuration files with proactive GUI warning notifications preventing accidental data loss.
@@ -116,14 +116,14 @@ wget -qO- https://raw.githubusercontent.com/dawiisss/ver/main/install.sh | bash
 * **System Tray Indicator**: Background StatusNotifierItem tray icon with embedded in-memory ARGB32 pixmap and theme fallback for quick window toggle and persistent daemon mode.
 
 ### Blazing Fast & Memory Efficient
-* **Minimal Memory Footprint**: Pure native compiled Rust architecture with GTK4/Libadwaita consumes negligible RAM (typically ~20–35 MB baseline).
-* **Instant Startup & Responsive UI**: Zero runtime overhead, sub-second launch times, and non-blocking asynchronous event handling across background network probes and connection sessions.
+* **Minimal Memory Footprint**: Pure native compiled Rust architecture with **Iced** consumes negligible RAM with zero GTK/Qt/WebView runtime dependencies.
+* **Instant Startup & Responsive UI**: Reactive rendering, sub-second launch times, custom frameless header bar, and non-blocking Tokio async handling across background network probes and connection sessions.
 
 ---
 
 ## Global Keyboard Shortcuts
 
-VER features comprehensive keyboard accelerators adhering to GNOME HIG standards:
+VER features comprehensive keyboard shortcuts across Linux and Windows:
 
 | Shortcut | Action |
 | :--- | :--- |
@@ -166,7 +166,7 @@ Installs the binary to `/usr/local/bin/ver` and desktop launchers to `/usr/local
 #### Install Options & Version Pinning:
 ```bash
 # Install a specific release version
-curl -fsSL https://raw.githubusercontent.com/dawiisss/ver/main/install.sh | bash -s -- --version v1.6.1
+curl -fsSL https://raw.githubusercontent.com/dawiisss/ver/main/install.sh | bash -s -- --version v2.0.0
 
 # Install to a custom prefix directory
 ./install.sh --prefix /opt/ver
@@ -204,18 +204,18 @@ sudo ./uninstall.sh --system
 
 Ensure the backend tools for your required protocols are installed on your system:
 
-| Protocol | Backend Package / Binary | Example Package Names |
+| Protocol | Linux Backend | Windows Backend |
 | :--- | :--- | :--- |
-| **RDP / XRDP** | `xfreerdp3` | `freerdp3`, `freerdp3-x11` |
-| **VNC** | `vncviewer`, `vncpasswd` | `tigervnc`, `tigervnc-viewer` |
-| **SPICE** | `remote-viewer` | `virt-viewer` |
-| **SSH** | Native Terminal Emulator | `ptyxis`, `gnome-terminal`, `konsole`, `alacritty`, `foot`, `wezterm`, `xterm` |
+| **RDP / XRDP** | `xfreerdp3` (`freerdp3`, `freerdp3-x11`) | Built-in `mstsc.exe` (or optional `wfreerdp.exe` / `wfreerdp3.exe`) |
+| **VNC** | `vncviewer`, `vncpasswd` (`tigervnc`) | `vncviewer.exe`, `vncpasswd.exe` (TigerVNC for Windows) |
+| **SPICE** | `remote-viewer` (`virt-viewer`) | `remote-viewer.exe` (`virt-viewer` Windows MSI) |
+| **SSH** | `ptyxis`, `gnome-terminal`, `konsole`, `alacritty`, `foot`, `wezterm`, `xterm` | Built-in `ssh.exe` + Windows Terminal (`wt.exe`), PowerShell, Alacritty, or WezTerm |
 
 ---
 
 ### Pre-Built Distribution Packages
 
-You can download pre-built packages from [GitHub Releases](https://github.com/dawiisss/ver/releases/latest) or build native packages locally:
+You can download pre-built packages for **Linux** (`.deb`, `.rpm`, `.pkg.tar.zst`, `.AppImage`, `.tar.gz`) and **Windows** (`ver-windows-x86_64-*.zip`) from [GitHub Releases](https://github.com/dawiisss/ver/releases/latest) or build Linux packages locally:
 
 ```bash
 ./build_deb.sh        # Generates Debian / Ubuntu .deb package
@@ -233,18 +233,21 @@ You can download pre-built packages from [GitHub Releases](https://github.com/da
 **Debian / Ubuntu / Pop!_OS:**
 ```bash
 sudo apt update
-sudo apt install build-essential rustc cargo libgtk-4-dev libadwaita-1-dev
+sudo apt install build-essential rustc cargo pkg-config libfontconfig1-dev libxkbcommon-dev libwayland-dev
 ```
 
 **Arch Linux / Manjaro / EndeavourOS:**
 ```bash
-sudo pacman -S base-devel rust gtk4 libadwaita
+sudo pacman -S base-devel rust fontconfig libxkbcommon
 ```
 
 **Fedora / RHEL:**
 ```bash
-sudo dnf install @development-tools rust cargo gtk4-devel libadwaita-devel
+sudo dnf install @development-tools rust cargo fontconfig-devel libxkbcommon-devel wayland-devel
 ```
+
+**Windows (10/11):**
+Install [Rustup](https://rustup.rs/) with the MSVC toolchain (Visual Studio Build Tools). No external C/GTK libraries are required.
 
 #### 2. Compile and Run
 ```bash
@@ -254,7 +257,7 @@ cargo run
 # Build optimized release binary
 cargo build --release
 ```
-The compiled binary will be located at `target/release/ver`. You can install it locally using `./install.sh --local`.
+The compiled binary will be located at `target/release/ver` (Linux) or `target\release\ver.exe` (Windows). On Linux you can install it locally using `./install.sh --local`.
 
 ---
 
@@ -265,17 +268,11 @@ Run the complete test suite across all unit, boundary, network, prober, and UI t
 cargo test --all-targets
 ```
 
-Tests that need a live, unlocked Secret Service keyring are opt-in. They use test-specific IDs; run them separately with:
+Tests that need a live, unlocked Secret Service keyring (Linux) are opt-in. They use test-specific IDs; run them separately with:
 ```bash
 cargo test --all-targets keyring -- --ignored
 ```
 The default suite tests unavailable-keyring errors in a separate process with an isolated D-Bus address. Network tests need permission to bind loopback sockets.
-
-Run the GTK integration tests with a virtual display.
-
-```bash
-xvfb-run -a cargo test --all-targets gtk_ -- --ignored
-```
 
 Verify linter compliance:
 ```bash
@@ -288,13 +285,13 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 VER is built on the shoulders of remarkable open-source projects and communities:
 
-* **[FreeRDP](https://www.freerdp.com/)**: For the industry-standard `xfreerdp3` client providing RDP/XRDP protocol support.
+* **[Iced](https://iced.rs/) & [iced_aw](https://github.com/iced-rs/iced_aw)**: For a fast, pure-Rust cross-platform GUI toolkit.
+* **[FreeRDP](https://www.freerdp.com/)**: For the industry-standard `xfreerdp3` / `wfreerdp` client providing RDP/XRDP protocol support.
 * **[TigerVNC](https://tigervnc.org/)**: For high-performance, secure VNC remote desktop client tooling.
 * **[SPICE Project](https://www.spice-space.org/)**: For low-latency VM and hypervisor streaming via `remote-viewer`.
 * **[OpenSSH](https://www.openssh.com/)**: For the gold standard in secure remote shell connectivity.
-* **[GNOME](https://www.gnome.org/) & [Libadwaita](https://gnome.pages.gitlab.gnome.org/libadwaita/)**: For modern, accessible Linux desktop design systems and HIG.
-* **[gtk-rs](https://gtk-rs.org/)**: For first-class, memory-safe Rust bindings to GTK 4 and Libadwaita.
-* **[oo7](https://github.com/bilelmoussaoui/oo7)**: For native Freedesktop Secret Service keyring integration in pure Rust.
+* **[oo7](https://github.com/bilelmoussaoui/oo7) & [keyring-rs](https://github.com/open-source-cooperative/keyring-rs)**: For native Linux Secret Service and Windows Credential Manager integration.
+* **[ksni](https://github.com/iovxw/ksni) & [tray-icon](https://github.com/tauri-apps/tray-icon)**: For native Linux StatusNotifierItem and Windows system tray integration.
 * **[Remmina](https://remmina.org/)**: For inspiring Linux remote management workflows.
 
 ---

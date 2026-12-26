@@ -309,6 +309,8 @@ pub enum SshForwardKind {
 }
 
 impl SshForwardKind {
+    pub const ALL: &'static [Self] = &[Self::Local, Self::Remote, Self::Dynamic];
+
     pub fn flag(self) -> &'static str {
         match self {
             SshForwardKind::Local => "-L",
@@ -316,6 +318,117 @@ impl SshForwardKind {
             SshForwardKind::Dynamic => "-D",
         }
     }
+}
+
+impl std::fmt::Display for SshForwardKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SshForwardKind::Local => write!(f, "Local (-L)"),
+            SshForwardKind::Remote => write!(f, "Remote (-R)"),
+            SshForwardKind::Dynamic => write!(f, "Dynamic SOCKS (-D)"),
+        }
+    }
+}
+
+impl Protocol {
+    pub const ALL: &'static [Self] = &[Self::Rdp, Self::Xrdp, Self::Vnc, Self::Ssh, Self::Spice];
+}
+
+impl Connection {
+    pub fn effective_group(&self) -> &str {
+        let trimmed = self.group.trim();
+        if trimmed.is_empty() {
+            "Ungrouped"
+        } else {
+            trimmed
+        }
+    }
+}
+
+impl RdpColorDepth {
+    pub const ALL: &'static [Self] = &[
+        Self::Automatic,
+        Self::GfxAvc444,
+        Self::GfxAvc420,
+        Self::GfxRfx,
+        Self::GfxRfxProgressive,
+        Self::RemoteFx,
+        Self::TrueColor32,
+        Self::TrueColor24,
+        Self::HighColor16,
+        Self::HighColor15,
+        Self::Colors256,
+    ];
+}
+
+impl std::fmt::Display for RdpColorDepth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label = match self {
+            Self::Automatic => "Auto (Default)",
+            Self::GfxAvc444 => "GFX AVC444 (32 bpp)",
+            Self::GfxAvc420 => "GFX AVC420 (32 bpp)",
+            Self::GfxRfx => "GFX RFX (32 bpp)",
+            Self::GfxRfxProgressive => "GFX RFX Progressive (32 bpp)",
+            Self::RemoteFx => "RemoteFX (32 bpp)",
+            Self::TrueColor32 => "True colour (32 bpp)",
+            Self::TrueColor24 => "True colour (24 bpp)",
+            Self::HighColor16 => "High colour (16 bpp)",
+            Self::HighColor15 => "High colour (15 bpp)",
+            Self::Colors256 => "256 colours (8 bpp)",
+        };
+        write!(f, "{}", label)
+    }
+}
+
+impl VncColorLevel {
+    pub const ALL: &'static [Self] = &[Self::Full, Self::Medium, Self::Low, Self::VeryLow];
+}
+
+impl VncEncodingOption {
+    pub const ALL: &'static [Self] = &[Self::Auto, Self::Tight, Self::Zrle, Self::Raw];
+}
+
+impl std::fmt::Display for VncEncodingOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label = match self {
+            Self::Auto => "Auto",
+            Self::Tight => "Tight",
+            Self::Zrle => "ZRLE",
+            Self::Raw => "Raw",
+        };
+        write!(f, "{}", label)
+    }
+}
+
+impl RdpNetworkProfile {
+    pub const ALL: &'static [Self] = &[
+        Self::Auto,
+        Self::Lan,
+        Self::Wan,
+        Self::Broadband,
+        Self::Modem,
+    ];
+}
+
+impl std::fmt::Display for RdpNetworkProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label = match self {
+            Self::Auto => "Auto",
+            Self::Lan => "LAN",
+            Self::Wan => "WAN",
+            Self::Broadband => "Broadband",
+            Self::Modem => "Modem",
+        };
+        write!(f, "{}", label)
+    }
+}
+
+impl RdpCertHandling {
+    pub const ALL: &'static [Self] = &[Self::Tofu, Self::Ignore, Self::Deny, Self::Ask];
+}
+
+impl RdpSecurityProtocol {
+    pub const ALL: &'static [Self] = &[Self::Auto, Self::Nla, Self::Tls, Self::Rdp, Self::Ext];
 }
 
 /// An SSH port forward. Dynamic (SOCKS) forwards have no destination.
