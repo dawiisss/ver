@@ -1,18 +1,22 @@
+use crate::prober::HostStatus;
 use iced::alignment::Vertical;
-use iced::widget::{button, column, container, row, scrollable, space, text, text_input, tooltip};
-use iced::{Element, Length, Padding, Theme};
-use iced_aw::{TabLabel, Tabs};
+use iced::widget::{
+    button, column, container, pick_list, row, rule, scrollable, space, text, text_input, toggler,
+    tooltip,
+};
+use iced::{Element, Length, Padding};
+use iced_aw::NumberInput;
 
 use crate::models::{
-    Connection, Protocol, RdpCertHandling, RdpColorDepth, RdpNetworkProfile, RdpSecurityProtocol,
-    SshForward, VncColorLevel, VncEncodingOption,
+    format_host_port, Connection, Protocol, RdpCertHandling, RdpColorDepth, RdpNetworkProfile,
+    RdpSecurityProtocol, SshForward, VncColorLevel, VncEncodingOption,
 };
 use crate::ui::components::{
-    combo_row, entry_row, file_picker_row, info_banner, number_row_u16, number_row_u8,
-    password_row, protocol_pill, settings_card, switch_row,
+    combo_row, entry, entry_row, file_picker_row, icon_button_with_tip, info_banner, number_row_u8,
+    password_input, settings_card, status_dot, switch_row, toolbar_icon_button,
 };
-use crate::ui::icons::{colored_icon, icon, IconKind};
-use crate::ui::theme::{self, VerColors};
+use crate::ui::icons::{colored_icon, icon, muted_icon, protocol_tile, IconKind};
+use crate::ui::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EditorTab {
@@ -28,6 +32,7 @@ pub struct ConnectionEditor {
     pub connection: Connection,
     pub password: String,
     pub password_loaded: bool,
+    pub password_load_failed: bool,
     pub show_password: bool,
     pub is_dirty: bool,
     pub active_tab: EditorTab,
@@ -101,8 +106,35 @@ pub enum EditorMessage {
     Connect,
     ViewSession,
     Duplicate,
+    CancelDraft,
     DeleteRequested,
     WakeOnLan,
+}
+
+pub(super) fn name_input_id() -> iced::widget::Id {
+    iced::widget::Id::new("ver_editor_name")
+}
+
+fn field<'a>(
+    label: &'static str,
+    input: impl Into<Element<'a, EditorMessage>>,
+    portion: u16,
+) -> Element<'a, EditorMessage> {
+    column![text(label).size(13), input.into()]
+        .spacing(5)
+        .width(Length::FillPortion(portion))
+        .into()
+}
+
+fn section<'a>(
+    title: &'static str,
+    body: impl Into<Element<'a, EditorMessage>>,
+) -> Element<'a, EditorMessage> {
+    container(column![text(title).size(15).font(theme::SEMIBOLD), body.into()].spacing(12))
+        .width(Length::Fill)
+        .padding([15, 18])
+        .style(theme::surface_card_container)
+        .into()
 }
 
 impl ConnectionEditor {
@@ -111,6 +143,7 @@ impl ConnectionEditor {
             connection,
             password,
             password_loaded: true,
+            password_load_failed: false,
             show_password: false,
             is_dirty: false,
             active_tab: EditorTab::General,
@@ -120,32 +153,22 @@ impl ConnectionEditor {
     }
 
     pub fn update_name(&mut self, name: &str) {
-        self.connection.name = name.to_string();
-        self.is_dirty = true;
+        self.apply(EditorMessage::NameChanged(name.into()));
     }
 
     pub fn update_host(&mut self, host: &str) {
-        self.connection.host = host.to_string();
-        self.is_dirty = true;
+        self.apply(EditorMessage::HostChanged(host.into()));
     }
 
     pub fn update_port(&mut self, port: u16) {
-        self.connection.port = port;
-        self.is_dirty = true;
+        self.apply(EditorMessage::PortChanged(port));
     }
 
     pub fn update_password(&mut self, password: &str) {
-        self.password = password.to_string();
-        self.is_dirty = true;
+        self.apply(EditorMessage::PasswordChanged(password.into()));
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.connection.name.trim().is_empty() {
-            return Err("Connection name cannot be empty".to_string());
-        }
-        if self.connection.host.trim().is_empty() {
-            return Err("Host cannot be empty".to_string());
-        }
         self.connection.validate()
     }
 
@@ -174,7 +197,11 @@ impl ConnectionEditor {
             EditorMessage::HostChanged(v) => self.connection.host = v,
             EditorMessage::PortChanged(v) => self.connection.port = v,
             EditorMessage::UsernameChanged(v) => self.connection.username = v,
-            EditorMessage::PasswordChanged(v) => self.password = v,
+            EditorMessage::PasswordChanged(v) => {
+                self.password = v;
+                self.password_loaded = true;
+                self.password_load_failed = false;
+            }
             EditorMessage::GroupChanged(v) => self.connection.group = v,
             EditorMessage::MacChanged(v) => self.connection.mac_address = v,
             EditorMessage::PinnedToggled(v) => self.connection.pinned = v,
@@ -315,317 +342,326 @@ impl ConnectionEditor {
             | EditorMessage::Connect
             | EditorMessage::ViewSession
             | EditorMessage::Duplicate
+            | EditorMessage::CancelDraft
             | EditorMessage::DeleteRequested
             | EditorMessage::WakeOnLan => return,
         }
         self.is_dirty = true;
     }
 
-    pub fn view(
+    pub fn view(&self, active: bool, pending: bool) -> Element<'_, EditorMessage> {
+        self.view_profile(active, pending, &HostStatus::Unknown, false)
+    }
+
+    pub(super) fn view_profile(
         &self,
-        is_active_session: bool,
-        is_pending_tunnel: bool,
+        active: bool,
+        pending: bool,
+        status: &HostStatus,
+        draft: bool,
     ) -> Element<'_, EditorMessage> {
-        let title_text = if self.connection.name.trim().is_empty() {
-            "New Connection"
-        } else {
-            self.connection.name.as_str()
-        };
+        let status = status.clone();
+        iced::widget::responsive(move |size| {
+            self.profile_layout(active, pending, &status, draft, size.width < 740.0)
+        })
+        .into()
+    }
 
-        let primary_action = if is_active_session {
-            button(
-                row![
-                    colored_icon(IconKind::Play, 14.0, iced::Color::WHITE),
-                    text("View Active Session").size(13)
-                ]
-                .spacing(6)
-                .align_y(Vertical::Center),
-            )
-            .on_press(EditorMessage::ViewSession)
-            .padding([8, 14])
-            .style(theme::primary_button)
-        } else if is_pending_tunnel {
-            button(text("Opening Tunnel…").size(13))
-                .padding([8, 14])
-                .style(theme::secondary_button)
+    fn profile_layout(
+        &self,
+        active: bool,
+        pending: bool,
+        status: &HostStatus,
+        draft: bool,
+        compact: bool,
+    ) -> Element<'_, EditorMessage> {
+        let conn = &self.connection;
+        let name = if conn.name.trim().is_empty() {
+            "New connection"
         } else {
-            button(
-                row![
-                    colored_icon(IconKind::Play, 14.0, iced::Color::WHITE),
-                    text("Connect").size(13)
-                ]
-                .spacing(6)
-                .align_y(Vertical::Center),
-            )
-            .on_press(EditorMessage::Connect)
-            .padding([8, 14])
-            .style(theme::primary_button)
+            conn.name.as_str()
         };
-
-        let save_label = if self.is_dirty { "Save *" } else { "Save" };
-        let save_btn = tooltip(
-            button(
-                row![icon(IconKind::Check, 14.0), text(save_label).size(13)]
-                    .spacing(5)
-                    .align_y(Vertical::Center),
-            )
-            .on_press(EditorMessage::Save)
-            .padding([8, 14])
-            .style(if self.is_dirty {
-                theme::dirty_save_button
+        let endpoint = if conn.host.trim().is_empty() {
+            "Enter a host to get started".into()
+        } else {
+            format_host_port(&conn.host, conn.resolve_port())
+        };
+        let mut details = row![].spacing(7).align_y(Vertical::Center);
+        if !draft && !conn.host.is_empty() {
+            let label = match status {
+                HostStatus::Online { latency_ms } => format!("Online · {latency_ms} ms"),
+                HostStatus::Offline { .. } => "Offline".into(),
+                HostStatus::Probing => "Checking…".into(),
+                HostStatus::Unknown => "Not checked".into(),
+            };
+            let (host, port) = conn.probe_target();
+            let label = if host != conn.host || port != conn.resolve_port() {
+                format!("SSH gateway · {label}")
             } else {
-                theme::secondary_button
-            }),
-            text("Save changes (Ctrl+S)").size(12),
-            tooltip::Position::Bottom,
-        )
-        .gap(4)
-        .padding(6)
-        .style(theme::surface_card_container);
-
-        let dup_btn = tooltip(
-            button(icon(IconKind::Copy, 15.0))
-                .on_press(EditorMessage::Duplicate)
-                .padding([8, 10])
-                .style(theme::secondary_button),
-            text("Duplicate Connection").size(12),
-            tooltip::Position::Bottom,
-        )
-        .gap(4)
-        .padding(6)
-        .style(theme::surface_card_container);
-
-        let mut header_actions = row![primary_action, save_btn, dup_btn]
-            .spacing(8)
-            .align_y(Vertical::Center);
-
-        if !self.connection.mac_address.trim().is_empty() {
-            header_actions = header_actions.push(
-                tooltip(
-                    button(
-                        row![icon(IconKind::Power, 14.0), text("Wake").size(12)]
-                            .spacing(5)
-                            .align_y(Vertical::Center),
-                    )
-                    .on_press(EditorMessage::WakeOnLan)
-                    .padding([8, 10])
-                    .style(theme::secondary_button),
-                    text("Send Wake-on-LAN Magic Packet").size(12),
-                    tooltip::Position::Bottom,
-                )
-                .gap(4)
-                .padding(6)
-                .style(theme::surface_card_container),
+                label
+            };
+            details = details.push(status_dot(status)).push(
+                text(format!("{label}  ·"))
+                    .size(12)
+                    .style(theme::muted_text),
             );
         }
-
-        header_actions = header_actions.push(
-            tooltip(
-                button(colored_icon(IconKind::Trash, 15.0, iced::Color::WHITE))
-                    .on_press(EditorMessage::DeleteRequested)
-                    .padding([8, 10])
-                    .style(theme::danger_button),
-                text("Delete Connection (Del)").size(12),
-                tooltip::Position::Bottom,
-            )
-            .gap(4)
-            .padding(6)
-            .style(theme::surface_card_container),
-        );
-
-        let header = row![
-            column![
-                row![
-                    icon(IconKind::for_protocol(self.connection.protocol), 20.0),
-                    text(title_text).size(20),
-                    protocol_pill(self.connection.protocol.as_str()),
-                ]
-                .spacing(10)
-                .align_y(Vertical::Center),
-                text(if self.connection.host.is_empty() {
-                    "Configure host, credentials, and protocol options".to_string()
-                } else {
-                    format!(
-                        "{}:{}",
-                        self.connection.host,
-                        self.connection.resolve_port()
-                    )
-                })
+        details = details.push(
+            text(endpoint)
                 .size(12)
-                .style(|t: &Theme| text::Style {
-                    color: Some(VerColors::from_theme(t).text_muted),
-                }),
-            ]
-            .spacing(3),
-            space::horizontal(),
-            header_actions,
+                .style(theme::muted_text)
+                .wrapping(text::Wrapping::None)
+                .width(Length::Fill),
+        );
+        let heading = column![
+            container(
+                text(name)
+                    .size(21)
+                    .font(theme::SEMIBOLD)
+                    .wrapping(text::Wrapping::None)
+            )
+            .clip(true)
+            .width(Length::Fill),
+            details.clip(true),
         ]
-        .align_y(Vertical::Center)
+        .spacing(4)
         .width(Length::Fill);
 
-        let general_body = self.view_general_tab();
-        let protocol_body = self.view_protocol_tab();
-
-        let mut tabs = Tabs::new(EditorMessage::TabSelected)
-            .push(
-                EditorTab::General,
-                TabLabel::Text("General".into()),
-                general_body,
-            )
-            .push(
-                EditorTab::Protocol,
-                TabLabel::Text(format!("{} Options", self.connection.protocol.as_str())),
-                protocol_body,
+        let mut actions = row![].spacing(4).align_y(Vertical::Center);
+        if draft {
+            actions = actions.push(
+                button(text("Cancel").size(13))
+                    .on_press(EditorMessage::CancelDraft)
+                    .padding([9, 12])
+                    .style(theme::ghost_button),
             );
-
-        if self.connection.protocol != Protocol::Ssh {
-            tabs = tabs.push(
-                EditorTab::Tunnel,
-                TabLabel::Text("SSH Tunnel".into()),
-                self.view_tunnel_tab(),
-            );
+        } else {
+            if !conn.mac_address.trim().is_empty() {
+                actions = actions.push(toolbar_icon_button(
+                    IconKind::Power,
+                    "Wake on LAN",
+                    EditorMessage::WakeOnLan,
+                ));
+            }
+            actions = actions
+                .push(toolbar_icon_button(
+                    IconKind::Copy,
+                    "Duplicate connection",
+                    EditorMessage::Duplicate,
+                ))
+                .push(icon_button_with_tip(
+                    IconKind::Trash,
+                    16.0,
+                    "Delete connection (Del)",
+                    EditorMessage::DeleteRequested,
+                    theme::window_close_button,
+                ))
+                .push(container(rule::vertical(1)).height(19).padding([0, 6]));
         }
+        let save = button(
+            text(if self.is_dirty {
+                "Save changes"
+            } else {
+                "Save"
+            })
+            .size(13)
+            .font(theme::SEMIBOLD),
+        )
+        .on_press_maybe((draft || self.is_dirty).then_some(EditorMessage::Save))
+        .padding([9, 14])
+        .style(if self.is_dirty {
+            theme::dirty_save_button
+        } else {
+            theme::secondary_button
+        });
+        let (label, action) = if active {
+            ("Session", EditorMessage::ViewSession)
+        } else if pending {
+            ("Opening…", EditorMessage::ViewSession)
+        } else {
+            ("Connect", EditorMessage::Connect)
+        };
+        let primary = button(
+            row![
+                colored_icon(IconKind::Play, 15.0, iced::Color::WHITE),
+                text(label).size(13).font(theme::SEMIBOLD)
+            ]
+            .spacing(7)
+            .align_y(Vertical::Center),
+        )
+        .on_press(action)
+        .padding([9, 16])
+        .style(theme::primary_button);
+        actions = actions
+            .push(
+                tooltip(
+                    save,
+                    text("Save connection (Ctrl+S)").size(12),
+                    tooltip::Position::Bottom,
+                )
+                .padding(6)
+                .gap(4)
+                .style(theme::surface_card_container),
+            )
+            .push(space().width(3))
+            .push(primary);
 
-        let tabs = tabs
-            .set_active_tab(&self.active_tab)
-            .tab_bar_style(theme::tab_bar_style)
-            .text_size(13.0)
-            .tab_label_padding(Padding::from([8, 14]))
-            .width(Length::Fill)
-            .height(Length::Fill);
-
-        let mut content = column![header]
+        let identity = row![protocol_tile(conn.protocol, 46.0), heading]
+            .spacing(12)
+            .align_y(Vertical::Center)
+            .width(Length::Fill);
+        let header: Element<'_, EditorMessage> = if compact {
+            column![identity, actions].spacing(10).into()
+        } else {
+            row![identity, actions]
+                .align_y(Vertical::Center)
+                .spacing(12)
+                .into()
+        };
+        let tab = |id, label: String| {
+            button(text(label).size(14).font(theme::SEMIBOLD))
+                .padding([8, 14])
+                .style(theme::tab_button(self.active_tab == id))
+                .on_press(EditorMessage::TabSelected(id))
+        };
+        let mut tabs = row![
+            tab(EditorTab::General, "General".into()),
+            tab(EditorTab::Protocol, format!("{} options", conn.protocol))
+        ]
+        .spacing(4);
+        if conn.protocol != Protocol::Ssh {
+            tabs = tabs.push(tab(EditorTab::Tunnel, "SSH tunnel".into()));
+        }
+        let body = match self.active_tab {
+            EditorTab::General => self.view_general_tab(),
+            EditorTab::Protocol => self.view_protocol_tab(),
+            EditorTab::Tunnel => self.view_tunnel_tab(),
+        };
+        let mut content = column![header, tabs]
             .spacing(14)
             .width(Length::Fill)
             .height(Length::Fill);
         if let Some(err) = &self.validation_error {
             content = content.push(info_banner(err, true, None));
         }
-        content = content.push(tabs);
-
-        container(content)
-            .max_width(820)
+        container(content.push(body))
+            .max_width(920)
             .width(Length::Fill)
             .height(Length::Fill)
-            .padding([18, 24])
+            .padding([20, 24])
             .into()
     }
 
     fn view_general_tab(&self) -> Element<'_, EditorMessage> {
         let conn = &self.connection;
-        let basic_card = settings_card(
-            "Connection Details",
-            None,
-            vec![
-                entry_row(
-                    "Name",
-                    None,
-                    "e.g. Production Bastion",
-                    &conn.name,
-                    EditorMessage::NameChanged,
-                ),
-                combo_row(
-                    "Protocol",
-                    None,
-                    Protocol::ALL,
-                    Some(conn.protocol),
-                    EditorMessage::ProtocolChanged,
-                ),
-                entry_row(
-                    "Host",
-                    Some("Hostname, IPv4, or IPv6 address"),
-                    "192.168.1.10",
-                    &conn.host,
-                    EditorMessage::HostChanged,
-                ),
-                number_row_u16(
-                    "Port",
-                    Some("TCP port (1–65535)"),
-                    conn.resolve_port(),
-                    1..=65535,
-                    EditorMessage::PortChanged,
-                ),
-            ],
-        );
-
-        let auth_rows = if conn.protocol == Protocol::Ssh {
-            vec![entry_row(
-                "Username",
-                Some("Leave empty to use your local user or ~/.ssh/config"),
-                "root",
-                &conn.username,
-                EditorMessage::UsernameChanged,
-            )]
-        } else {
-            let user_hint = if matches!(conn.protocol, Protocol::Rdp | Protocol::Xrdp) {
-                Some("For Windows Microsoft accounts, use MicrosoftAccount\\email@outlook.com")
-            } else {
-                None
-            };
-            vec![
-                entry_row(
-                    "Username",
-                    user_hint,
-                    "administrator",
-                    &conn.username,
-                    EditorMessage::UsernameChanged,
-                ),
-                password_row(
-                    "Password",
-                    Some(if self.password_loaded {
-                        "Stored securely in system keyring"
-                    } else {
-                        "Loading password from keyring…"
-                    }),
-                    "••••••••",
-                    &self.password,
-                    self.show_password,
-                    EditorMessage::PasswordChanged,
-                    EditorMessage::ToggleShowPassword,
-                ),
-            ]
-        };
-        let auth_card = settings_card("Authentication", None, auth_rows);
-
-        let org_card = settings_card(
-            "Organization & Power",
-            None,
-            vec![
-                entry_row(
-                    "Group",
-                    Some("Empty places connection in Ungrouped"),
-                    "Production",
-                    &conn.group,
-                    EditorMessage::GroupChanged,
-                ),
-                switch_row(
-                    "Pin to Top & Tray",
-                    Some("Keep this connection pinned in the sidebar and system tray"),
-                    conn.pinned,
-                    EditorMessage::PinnedToggled,
-                ),
-                entry_row(
-                    "MAC Address (Wake-on-LAN)",
-                    Some("Optional — enables the Wake button (e.g. AA:BB:CC:DD:EE:FF)"),
-                    "AA:BB:CC:DD:EE:FF",
-                    &conn.mac_address,
-                    EditorMessage::MacChanged,
-                ),
-            ],
-        );
-
-        scrollable(
-            column![basic_card, auth_card, org_card]
-                .spacing(14)
-                .padding(Padding {
-                    top: 12.0,
-                    right: 4.0,
-                    bottom: 24.0,
-                    left: 4.0,
-                }),
+        let name = entry(
+            "e.g. Production gateway",
+            &conn.name,
+            EditorMessage::NameChanged,
         )
-        .height(Length::Fill)
-        .into()
+        .id(name_input_id());
+        let protocol = pick_list(
+            Protocol::ALL,
+            Some(conn.protocol),
+            EditorMessage::ProtocolChanged,
+        )
+        .padding([8, 10])
+        .text_size(14)
+        .width(Length::Fill)
+        .style(theme::pick_list_style);
+        let host = entry(
+            "Hostname or IP address",
+            &conn.host,
+            EditorMessage::HostChanged,
+        );
+        let port = NumberInput::new(&conn.resolve_port(), 1..=65535, EditorMessage::PortChanged)
+            .width(Length::Fill)
+            .set_size(14)
+            .padding([8, 10])
+            .ignore_scroll(true)
+            .style(theme::number_input_style)
+            .input_style(theme::input_style);
+        let address = column![
+            row![field("Name", name, 2), field("Protocol", protocol, 1)].spacing(16),
+            row![field("Host", host, 2), field("Port", port, 1)].spacing(16),
+        ]
+        .spacing(12);
+        let username = entry(
+            if conn.protocol == Protocol::Ssh {
+                "Default SSH user"
+            } else {
+                "Username"
+            },
+            &conn.username,
+            EditorMessage::UsernameChanged,
+        );
+        let mut auth = row![field("Username", username, 1)].spacing(16);
+        if conn.protocol != Protocol::Ssh {
+            let password = password_input(
+                entry(
+                    if self.password_loaded {
+                        "Optional"
+                    } else if self.password_load_failed {
+                        "Keyring unavailable"
+                    } else {
+                        "Loading…"
+                    },
+                    &self.password,
+                    EditorMessage::PasswordChanged,
+                ),
+                self.show_password,
+                EditorMessage::ToggleShowPassword,
+                34,
+            );
+            auth = auth.push(field("Password", password, 1));
+        }
+        let hint = match conn.protocol {
+            Protocol::Ssh => "Leave blank to use your SSH configuration or local username.",
+            _ if self.password_load_failed => {
+                "Keyring unavailable. Leave the password blank to keep it unchanged."
+            }
+            Protocol::Rdp | Protocol::Xrdp => {
+                r"Microsoft account? Use MicrosoftAccount\email@example.com. Passwords use the system keyring."
+            }
+            _ => "Passwords are saved in the system keyring.",
+        };
+        let authentication = column![auth, text(hint).size(12).style(theme::muted_text)].spacing(8);
+        let group = entry("Ungrouped", &conn.group, EditorMessage::GroupChanged);
+        let mac = entry(
+            "AA:BB:CC:DD:EE:FF",
+            &conn.mac_address,
+            EditorMessage::MacChanged,
+        );
+        let organization = column![
+            row![
+                field("Group", group, 1),
+                field("Wake-on-LAN MAC (optional)", mac, 1)
+            ]
+            .spacing(16),
+            row![
+                muted_icon(IconKind::Pin, 15.0),
+                text("Pin to sidebar and tray").size(13).width(Length::Fill),
+                toggler(conn.pinned)
+                    .on_toggle(EditorMessage::PinnedToggled)
+                    .size(19.0)
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center)
+        ]
+        .spacing(14);
+        let cards = column![
+            section("Connection details", address),
+            section("Authentication", authentication),
+            section("Organization & power", organization),
+        ]
+        .spacing(12)
+        .padding(Padding {
+            top: 2.0,
+            right: 12.0,
+            bottom: 12.0,
+            left: 1.0,
+        });
+        scrollable(cards).height(Length::Fill).into()
     }
 
     fn view_protocol_tab(&self) -> Element<'_, EditorMessage> {

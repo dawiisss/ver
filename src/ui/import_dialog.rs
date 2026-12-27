@@ -2,16 +2,16 @@ use std::path::PathBuf;
 
 use iced::alignment::Vertical;
 use iced::widget::{button, column, container, pick_list, row, scrollable, space, text};
-use iced::{Element, Length, Theme};
+use iced::{Element, Length};
 
 use crate::importers::{
     import_connections_json, import_rdp_file, import_remmina_file, import_ssh_config_file,
     scan_remmina_profiles, ImportConflictStrategy,
 };
-use crate::models::Connection;
+use crate::models::{format_host_port, Connection};
 use crate::ui::components::{info_banner, modal_overlay, protocol_pill};
 use crate::ui::icons::{icon, IconKind};
-use crate::ui::theme::{self, VerColors};
+use crate::ui::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictChoice {
@@ -226,9 +226,7 @@ impl ImportDialog {
         };
 
         let mut body = column![
-            text(intro).size(12).style(|t: &Theme| text::Style {
-                color: Some(VerColors::from_theme(t).text_muted),
-            }),
+            text(intro).size(12).style(theme::muted_text),
             sources,
             conflict_row,
         ]
@@ -237,18 +235,14 @@ impl ImportDialog {
         if let Some(err) = &self.error {
             body = body.push(info_banner(err, true, None));
         } else if let Some(status) = &self.status {
-            body = body.push(text(status).size(12).style(|t: &Theme| text::Style {
-                color: Some(VerColors::from_theme(t).text_muted),
-            }));
+            body = body.push(text(status).size(12).style(theme::muted_text));
         }
 
         let preview: Element<'_, ImportMessage> = if self.staged.is_empty() {
             container(
                 text("No connections staged for import yet.")
                     .size(13)
-                    .style(|t: &Theme| text::Style {
-                        color: Some(VerColors::from_theme(t).text_muted),
-                    }),
+                    .style(theme::muted_text),
             )
             .padding(24)
             .center_x(Length::Fill)
@@ -260,11 +254,9 @@ impl ImportDialog {
                     container(
                         row![
                             text(&conn.name).size(13).width(Length::Fill),
-                            text(format!("{}:{}", conn.host, conn.resolve_port()))
+                            text(format_host_port(&conn.host, conn.resolve_port()))
                                 .size(11)
-                                .style(|t: &Theme| text::Style {
-                                    color: Some(VerColors::from_theme(t).text_muted),
-                                }),
+                                .style(theme::muted_text),
                             protocol_pill(conn.protocol.as_str()),
                         ]
                         .spacing(8)
@@ -274,7 +266,9 @@ impl ImportDialog {
                     .style(theme::surface_card_container),
                 );
             }
-            scrollable(list).height(Length::Fixed(220.0)).into()
+            scrollable(list.padding(iced::Padding::default().right(14)))
+                .height(Length::Fixed(220.0))
+                .into()
         };
 
         body = body.push(preview);

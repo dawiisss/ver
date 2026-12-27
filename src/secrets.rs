@@ -23,40 +23,25 @@ async fn get_cached_keyring() -> Result<&'static Keyring> {
         .await
 }
 
+// Older Python keyring entries store the connection ID as "username".
+#[cfg(unix)]
+const ID_ATTRIBUTES: [&str; 2] = ["connection_id", "username"];
+
 /// Retrieves password for connection ID from Secret Service (oo7 keyring).
 #[cfg(unix)]
 async fn get_password_inner(id: &str) -> Result<Option<String>> {
     let keyring = get_cached_keyring().await?;
 
-    // Primary search using "service" and "connection_id"
-    let items = keyring
-        .search_items(&HashMap::from([
-            ("service", SERVICE_NAME),
-            ("connection_id", id),
-        ]))
-        .await
-        .context("Failed to search secret keyring for connection password")?;
-
-    if let Some(item) = items.first() {
-        let secret_bytes = item
-            .secret()
+    for attribute in ID_ATTRIBUTES {
+        let items = keyring
+            .search_items(&HashMap::from([("service", SERVICE_NAME), (attribute, id)]))
             .await
-            .context("Failed to retrieve secret bytes")?;
-        let password =
-            String::from_utf8(secret_bytes.to_vec()).context("Secret is not valid UTF-8")?;
-        return Ok(Some(password));
-    }
-
-    // Legacy fallback search matching Python keyring attributes ("username" = id)
-    let legacy_items = keyring
-        .search_items(&HashMap::from([
-            ("service", SERVICE_NAME),
-            ("username", id),
-        ]))
-        .await
-        .context("Failed to search Secret Service keyring")?;
-
-    if let Some(item) = legacy_items.first() {
+            .context(if attribute == "connection_id" {
+                "Failed to search secret keyring for connection password"
+            } else {
+                "Failed to search Secret Service keyring"
+            })?;
+        let Some(item) = items.first() else { continue };
         let secret_bytes = item
             .secret()
             .await
@@ -98,32 +83,16 @@ async fn set_password_inner(id: &str, password: &str) -> Result<()> {
 async fn delete_password_inner(id: &str) -> Result<()> {
     let keyring = get_cached_keyring().await?;
 
-    let items = keyring
-        .search_items(&HashMap::from([
-            ("service", SERVICE_NAME),
-            ("connection_id", id),
-        ]))
-        .await
-        .context("Failed to search Secret Service keyring")?;
-
-    for item in items {
-        item.delete()
+    for attribute in ID_ATTRIBUTES {
+        let items = keyring
+            .search_items(&HashMap::from([("service", SERVICE_NAME), (attribute, id)]))
             .await
-            .context("Failed to delete password from keyring")?;
-    }
-
-    let legacy_items = keyring
-        .search_items(&HashMap::from([
-            ("service", SERVICE_NAME),
-            ("username", id),
-        ]))
-        .await
-        .context("Failed to search Secret Service keyring")?;
-
-    for item in legacy_items {
-        item.delete()
-            .await
-            .context("Failed to delete password from keyring")?;
+            .context("Failed to search Secret Service keyring")?;
+        for item in items {
+            item.delete()
+                .await
+                .context("Failed to delete password from keyring")?;
+        }
     }
 
     Ok(())
@@ -230,13 +199,16 @@ pub async fn delete_password(id: &str) -> Result<()> {
 
 fn run_sync<F, T>(future: F) -> Result<T>
 where
-    F: std::future::Future<Output = Result<T>> + Send + 'static,
-    T: Send + 'static,
+    F: std::future::Future<Output = Result<T>> + Send,
+    T: Send,
 {
     if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::spawn(move || get_shared_runtime().block_on(future))
-            .join()
-            .map_err(|_| anyhow::anyhow!("Keyring worker thread panicked"))?
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || get_shared_runtime().block_on(future))
+                .join()
+                .map_err(|_| anyhow::anyhow!("Keyring worker thread panicked"))?
+        })
     } else {
         get_shared_runtime().block_on(future)
     }
@@ -244,21 +216,17 @@ where
 
 /// Synchronous wrapper around get_password for non-async contexts.
 pub fn get_password_sync(id: &str) -> Result<Option<String>> {
-    let id_owned = id.to_string();
-    run_sync(async move { get_password(&id_owned).await })
+    run_sync(get_password(id))
 }
 
 /// Synchronous wrapper around set_password for non-async contexts.
 pub fn set_password_sync(id: &str, password: &str) -> Result<()> {
-    let id_owned = id.to_string();
-    let pass_owned = password.to_string();
-    run_sync(async move { set_password(&id_owned, &pass_owned).await })
+    run_sync(set_password(id, password))
 }
 
 /// Synchronous wrapper around delete_password for non-async contexts.
 pub fn delete_password_sync(id: &str) -> Result<()> {
-    let id_owned = id.to_string();
-    run_sync(async move { delete_password(&id_owned).await })
+    run_sync(delete_password(id))
 }
 
 #[cfg(test)]
@@ -324,15 +292,31 @@ mod tests {
         let get_res = get_password(test_id).await;
         assert!(get_res.is_ok());
 
-        let set_res = set_password(test_id, test_pass).await;
-        assert!(set_res.is_ok());
+        #[cfg(unix)]
+        {
+            let keyring = get_cached_keyring().await.unwrap();
+            keyring
+                .create_item(
+                    "VER legacy test entry",
+                    &HashMap::from([("service", SERVICE_NAME), ("username", test_id)]),
+                    b"legacy",
+                    false,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                get_password_sync(test_id).unwrap().as_deref(),
+                Some("legacy")
+            );
+        }
+
+        set_password_sync(test_id, test_pass).unwrap();
         assert_eq!(
             get_password(test_id).await.unwrap().as_deref(),
             Some(test_pass)
         );
 
-        let del_res = delete_password(test_id).await;
-        assert!(del_res.is_ok());
+        delete_password_sync(test_id).unwrap();
         assert_eq!(get_password(test_id).await.unwrap(), None);
     }
 

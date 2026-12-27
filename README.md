@@ -44,6 +44,7 @@ wget -qO- https://raw.githubusercontent.com/dawiisss/ver/main/install.sh | bash
   - [Blazing Fast & Memory Efficient](#blazing-fast--memory-efficient)
 - [Global Keyboard Shortcuts](#global-keyboard-shortcuts)
 - [Installation & Packaging](#installation--packaging)
+  - [Updating VER](#updating-ver)
   - [Automated Installation](#automated-installation)
   - [Install Options & Version Pinning](#install-options--version-pinning)
   - [Uninstallation](#uninstallation)
@@ -58,14 +59,16 @@ wget -qO- https://raw.githubusercontent.com/dawiisss/ver/main/install.sh | bash
 
 ## Key Features
 
+Choose **New** to start a draft. **Save** adds it to the sidebar. **Connect** uses the current details without saving them. If you switch profiles or quit with unsaved edits, VER asks whether to keep editing or discard them.
+
 ### Quick Connect (<kbd>Ctrl+K</kbd>)
 * **Universal URI & Shorthand Parsing**: Connect instantly using URIs (`ssh://user@host:port`, `rdp://admin@server`, `vnc://10.0.0.5:5901`, `spice://hypervisor:5900`) or intuitive shorthands (`user@host:2222`, `host:3389`, IPv6 `[fe80::1]:22`).
 * **Live Autocomplete**: Dynamic, real-time extraction and field population for protocols, hosts, ports, and usernames as you type.
 * **Dual Execution Modes**: Launch immediately for one-off ad-hoc sessions ("Connect") or persist directly to your connection library ("Save & Connect").
 
 ### Pinned & Recent Connections
-* **Pin to Top (<kbd>Ctrl+P</kbd>)**: Star a connection in the sidebar to list it under a "Pinned" header above all groups.
-* **Recent Connections**: The header bar's Recent menu lists the last five connections you launched.
+* **Pin to Top (<kbd>Ctrl+P</kbd>)**: Turn on **Pin to sidebar and tray** and save the profile, or use the shortcut to pin a saved profile immediately.
+* **Recent Connections**: Open **Quick Connect** to choose from your five most recent saved connections.
 * **Launch from the Tray**: The system tray menu launches pinned connections directly and recent ones from its "Recent" submenu, without opening the main window first.
 
 ### Host Reachability Prober & Smart Wake-on-LAN
@@ -129,13 +132,16 @@ VER features comprehensive keyboard shortcuts across Linux and Windows:
 | :--- | :--- |
 | <kbd>Ctrl</kbd> + <kbd>K</kbd> | Open **Quick Connect** dialog |
 | <kbd>Ctrl</kbd> + <kbd>N</kbd> | Create **New Connection** |
-| <kbd>Ctrl</kbd> + <kbd>F</kbd> | Focus **Search Connections** bar |
+| <kbd>Ctrl</kbd> + <kbd>S</kbd> | Save the current connection |
+| <kbd>Ctrl</kbd> + <kbd>F</kbd> | Focus search and select its contents |
+| <kbd>Tab</kbd> / <kbd>Shift</kbd> + <kbd>Tab</kbd> | Move between input fields |
+| <kbd>Esc</kbd> | Close the dialog or clear the search filter |
 | <kbd>Ctrl</kbd> + <kbd>I</kbd> | Open **Import Connections** dialog |
 | <kbd>Ctrl</kbd> + <kbd>E</kbd> | Open **Export Connections** dialog |
 | <kbd>Ctrl</kbd> + <kbd>D</kbd> | Open **Network Device Discovery** |
 | <kbd>Ctrl</kbd> + <kbd>,</kbd> | Open **Preferences** window |
 | <kbd>F5</kbd> / <kbd>Ctrl</kbd> + <kbd>R</kbd> | **Refresh Reachability** status for all hosts |
-| <kbd>Return</kbd> | **Launch** selected connection |
+| <kbd>Return</kbd> | Select the first result in search, or launch the selected connection outside text fields |
 | <kbd>Delete</kbd> | **Delete** selected connection |
 | <kbd>Ctrl</kbd> + <kbd>P</kbd> | **Pin / Unpin** selected connection |
 | <kbd>Ctrl</kbd> + <kbd>?</kbd> / <kbd>F1</kbd> | Open **Keyboard Shortcuts** cheat sheet |
@@ -144,6 +150,16 @@ VER features comprehensive keyboard shortcuts across Linux and Windows:
 ---
 
 ## Installation & Packaging
+
+### Updating VER
+
+Open **Preferences → Software updates** or the **ⓘ** button in the toolbar. Choose **Check for updates** to look for a newer stable [GitHub release](https://github.com/dawiisss/ver/releases). **Check for updates on startup** is off by default. Enabling it checks once per launch and shows **Update** in the toolbar when a newer version is available. Downloads require a separate click.
+
+- **Install update** is available for x86-64 release builds installed as `~/.local/bin/ver`, user-owned `.AppImage` files in your home directory, and writable Windows portable installations named `ver.exe`.
+- For system packages, custom prefixes, development builds and other architectures, choose **View release** or update through your package manager.
+- Keep VER running until installation finishes. Finish your remote sessions, close the dialog, press **Ctrl+Q** and reopen VER to use the new version. Closing to the tray leaves the old version running.
+
+VER requests release metadata over HTTPS without sending connection profiles or credentials. The updater checks the package size and GitHub-provided SHA-256 digest before staging the executable. It trusts the GitHub release and its publisher. The digest is not an independent publisher signature. Only the executable or AppImage is replaced. Your settings, profiles and keyring remain in place.
 
 ### Automated Installation
 

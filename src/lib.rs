@@ -7,6 +7,7 @@ pub mod secrets;
 pub mod storage;
 pub mod tray;
 pub mod ui;
+pub mod updater;
 
 pub use importers::{
     export_connections_json, export_rdp_file, import_connections_json, import_rdp_content,

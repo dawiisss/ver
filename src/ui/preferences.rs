@@ -48,6 +48,7 @@ pub enum PreferencesMessage {
     DefaultProtocolChanged(Protocol),
     AutoConnectLastToggled(bool),
     DefaultVncColorChanged(VncColorLevel),
+    Updates,
     Close,
 }
 
@@ -96,6 +97,10 @@ impl PreferencesWindow {
 
         let body = column![appearance, defaults].spacing(14);
         let footer = row![
+            button(text("Software updates").size(13))
+                .on_press(PreferencesMessage::Updates)
+                .padding([8, 12])
+                .style(theme::secondary_button),
             space::horizontal(),
             button(text("Done").size(13))
                 .on_press(PreferencesMessage::Close)

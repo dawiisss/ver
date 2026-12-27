@@ -1,11 +1,11 @@
 use iced::alignment::Vertical;
 use iced::widget::{button, column, row, space, text, text_input, toggler};
-use iced::{Element, Length, Theme};
+use iced::{Element, Length};
 
-use crate::models::Connection;
-use crate::ui::components::modal_overlay;
-use crate::ui::icons::{colored_icon, muted_icon, IconKind};
-use crate::ui::theme::{self, VerColors};
+use crate::models::{format_host_port, Connection};
+use crate::ui::components::{modal_overlay, password_input};
+use crate::ui::icons::{colored_icon, IconKind};
+use crate::ui::theme;
 
 pub fn username_input_id() -> iced::widget::Id {
     iced::widget::Id::new("ver_cred_prompt_username")
@@ -74,15 +74,12 @@ impl CredentialsPrompt {
     pub fn view(&self) -> Element<'_, CredentialsMessage> {
         let mut body = column![
             text(format!(
-                "Enter credentials for '{}' ({}:{}).",
+                "Enter credentials for '{}' ({}).",
                 self.connection.name,
-                self.connection.host,
-                self.connection.resolve_port()
+                format_host_port(&self.connection.host, self.connection.resolve_port())
             ))
             .size(12)
-            .style(|t: &Theme| text::Style {
-                color: Some(VerColors::from_theme(t).text_muted),
-            }),
+            .style(theme::muted_text),
             column![
                 text("Username").size(12),
                 text_input("e.g. Administrator", &self.username)
@@ -106,30 +103,19 @@ impl CredentialsPrompt {
             .spacing(4),
             column![
                 text("Password").size(12),
-                row![
-                    text_input("••••••••", &self.password)
+                password_input(
+                    text_input("Enter password", &self.password)
                         .id(password_input_id())
-                        .secure(!self.show_password)
                         .on_input(CredentialsMessage::PasswordChanged)
                         .on_submit(CredentialsMessage::Submit)
                         .padding([8, 10])
                         .size(13)
                         .width(Length::Fill)
                         .style(theme::input_style),
-                    button(muted_icon(
-                        if self.show_password {
-                            IconKind::EyeOff
-                        } else {
-                            IconKind::Eye
-                        },
-                        15.0,
-                    ))
-                    .on_press(CredentialsMessage::ToggleShowPassword)
-                    .padding([7, 9])
-                    .style(theme::secondary_button),
-                ]
-                .spacing(6)
-                .align_y(Vertical::Center),
+                    self.show_password,
+                    CredentialsMessage::ToggleShowPassword,
+                    32
+                ),
             ]
             .spacing(4),
         ]

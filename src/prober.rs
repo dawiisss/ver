@@ -98,25 +98,25 @@ pub fn probe_host_sync(host: &str, port: u16, timeout: Duration) -> HostStatus {
 
 /// Spawns a background thread pool to probe multiple connection targets concurrently
 /// and stream results over an `async_channel::Sender`. Does not depend on Tokio reactor.
-pub fn spawn_batch_probe(
-    targets: Vec<(String, String, u16)>, // (conn_id, host, port)
+pub fn spawn_batch_probe<Id: Send + 'static>(
+    targets: Vec<(Id, String, u16)>, // (request identifier, host, port)
     timeout: Duration,
     concurrency: usize,
-    tx: async_channel::Sender<(String, HostStatus)>,
+    tx: async_channel::Sender<(Id, HostStatus)>,
 ) {
     if targets.is_empty() {
         return;
     }
 
+    let num_workers = concurrency.clamp(1, 16).min(targets.len());
     std::thread::spawn(move || {
-        let (work_tx, work_rx) = async_channel::unbounded::<(String, String, u16)>();
+        let (work_tx, work_rx) = async_channel::unbounded::<(Id, String, u16)>();
 
         for item in targets {
             let _ = work_tx.send_blocking(item);
         }
         drop(work_tx); // close queue
 
-        let num_workers = concurrency.clamp(1, 16);
         let mut handles = Vec::new();
 
         for _ in 0..num_workers {

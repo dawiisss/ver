@@ -36,7 +36,7 @@ impl Protocol {
 
 impl std::fmt::Display for Protocol {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.as_str())
+        f.write_str(&self.as_str().to_ascii_uppercase())
     }
 }
 
@@ -958,6 +958,7 @@ pub struct AppConfig {
     pub theme: String,
     pub default_protocol: Protocol,
     pub auto_connect_last: bool,
+    pub check_updates_on_startup: bool,
     pub default_vnc_color_level: VncColorLevel,
     pub last_connected_id: Option<String>,
     /// Most recently launched connection IDs, newest first.
@@ -970,6 +971,7 @@ impl Default for AppConfig {
             theme: default_theme(),
             default_protocol: Protocol::default(),
             auto_connect_last: false,
+            check_updates_on_startup: false,
             default_vnc_color_level: VncColorLevel::default(),
             last_connected_id: None,
             recent_connection_ids: Vec::new(),

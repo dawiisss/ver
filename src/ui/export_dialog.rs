@@ -3,12 +3,12 @@ use std::path::PathBuf;
 
 use iced::alignment::Vertical;
 use iced::widget::{button, checkbox, column, container, row, scrollable, space, text};
-use iced::{Element, Length, Theme};
+use iced::{Element, Length};
 
-use crate::models::{Connection, Protocol};
+use crate::models::{format_host_port, Connection, Protocol};
 use crate::ui::components::{modal_overlay, protocol_pill};
 use crate::ui::icons::{colored_icon, icon, IconKind};
-use crate::ui::theme::{self, VerColors};
+use crate::ui::theme;
 
 #[derive(Debug, Clone)]
 pub struct ExportDialog {
@@ -60,9 +60,7 @@ impl ExportDialog {
                 connections.len()
             ))
             .size(12)
-            .style(|t: &Theme| text::Style {
-                color: Some(VerColors::from_theme(t).text_muted),
-            })
+            .style(theme::muted_text)
             .width(Length::Fill),
             button(text("Select All").size(11))
                 .on_press(ExportMessage::SelectAll)
@@ -80,9 +78,7 @@ impl ExportDialog {
             container(
                 text("No saved connections to export.")
                     .size(13)
-                    .style(|t: &Theme| text::Style {
-                        color: Some(VerColors::from_theme(t).text_muted),
-                    }),
+                    .style(theme::muted_text),
             )
             .padding(20)
             .center_x(Length::Fill)
@@ -105,11 +101,9 @@ impl ExportDialog {
                                 .size(16.0)
                                 .text_size(13),
                             space::horizontal(),
-                            text(format!("{}:{}", conn.host, conn.resolve_port()))
+                            text(format_host_port(&conn.host, conn.resolve_port()))
                                 .size(11)
-                                .style(|t: &Theme| text::Style {
-                                    color: Some(VerColors::from_theme(t).text_muted),
-                                }),
+                                .style(theme::muted_text),
                             protocol_pill(conn.protocol.as_str()),
                         ]
                         .spacing(8)
@@ -119,7 +113,9 @@ impl ExportDialog {
                     .style(theme::surface_card_container),
                 );
             }
-            scrollable(list).height(Length::Fixed(190.0)).into()
+            scrollable(list.padding(iced::Padding::default().right(14)))
+                .height(Length::Fixed(180.0))
+                .into()
         };
 
         let mut json_btn = button(
@@ -143,9 +139,7 @@ impl ExportDialog {
                         text("VER JSON Backup").size(14),
                         text("Passwords remain in the OS keyring and are excluded from backups.")
                             .size(11)
-                            .style(|t: &Theme| text::Style {
-                                color: Some(VerColors::from_theme(t).text_muted),
-                            }),
+                            .style(theme::muted_text),
                     ]
                     .spacing(2)
                     .width(Length::Fill),
@@ -190,9 +184,7 @@ impl ExportDialog {
             row![
                 column![
                     text("Standard RDP File (.rdp)").size(14),
-                    text(rdp_subtitle).size(11).style(|t: &Theme| text::Style {
-                        color: Some(VerColors::from_theme(t).text_muted),
-                    }),
+                    text(rdp_subtitle).size(11).style(theme::muted_text),
                 ]
                 .spacing(3)
                 .width(Length::Fill),

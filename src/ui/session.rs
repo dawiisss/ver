@@ -4,19 +4,20 @@ use std::sync::{Arc, Mutex};
 
 use iced::alignment::Vertical;
 use iced::widget::{button, column, container, row, rule, scrollable, space, text};
-use iced::{Alignment, Color, Element, Font, Length, Padding, Theme};
+use iced::{Alignment, Color, Element, Font, Length, Padding};
 use iced_aw::{Card, Spinner};
 
 use crate::launcher::{self, SshTunnel};
 use crate::models::{Connection, Protocol};
 use crate::ui::components::{active_badge, failed_badge, info_banner};
 use crate::ui::icons::{colored_icon, icon, IconKind};
-use crate::ui::theme::{self, VerColors};
+use crate::ui::theme;
 
 const TERMINAL_HANDOFF_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
 const MAX_LOG_CHUNK_BYTES: u64 = 8192;
 const MAX_LOG_BYTES: usize = 256 * 1024;
 const MAX_LOG_LINES: usize = 2000;
+const MAX_SUMMARY_BYTES: usize = 120;
 
 #[derive(Debug, Clone)]
 pub enum ExternalSessionEvent {
@@ -207,8 +208,12 @@ impl FailedSession {
             .map(str::trim)
             .find(|l| !l.is_empty())
             .map(|line| {
-                if line.len() > 120 {
-                    format!("{}…", &line[..120])
+                if line.len() > MAX_SUMMARY_BYTES {
+                    let mut end = MAX_SUMMARY_BYTES;
+                    while !line.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    format!("{}…", &line[..end])
                 } else {
                     line.to_string()
                 }
@@ -370,7 +375,7 @@ fn stream_output(
 }
 
 pub fn launch_viewer(conn: &Connection, pass: &str) -> Result<std::process::Child, String> {
-    let pass_opt = Some(pass).filter(|p| !p.is_empty());
+    let pass_opt = Some(pass);
     match conn.protocol {
         Protocol::Rdp | Protocol::Xrdp => launcher::launch_rdp(conn, pass_opt),
         Protocol::Ssh => launcher::launch_ssh(conn),
@@ -385,16 +390,9 @@ pub fn launch_viewer_via_tunnel(
     tunnel: &SshTunnel,
 ) -> Result<std::process::Child, String> {
     if matches!(conn.protocol, Protocol::Rdp | Protocol::Xrdp) {
-        launcher::launch_rdp_with_proxy(
-            conn,
-            Some(pass).filter(|p| !p.is_empty()),
-            Some(tunnel.local_port),
-        )
+        launcher::launch_rdp_with_proxy(conn, Some(pass), Some(tunnel.local_port))
     } else {
-        let mut local = conn.clone();
-        local.host = "127.0.0.1".into();
-        local.port = tunnel.local_port;
-        launch_viewer(&local, pass)
+        launch_viewer(&launcher::tunnel_target(conn, tunnel.local_port), pass)
     }
 }
 
@@ -506,63 +504,59 @@ pub enum SessionViewMessage {
     CopyLog(String),
 }
 
-pub fn view_active_session<'a>(session: &'a ActiveSession) -> Element<'a, SessionViewMessage> {
-    let header = row![
-        column![
-            row![
-                text(format!("Active Session: {}", session.conn_name)).size(20),
-                active_badge(),
-            ]
-            .spacing(10)
-            .align_y(Vertical::Center),
-            text("External viewer is running. Process output is captured below.")
-                .size(12)
-                .style(|t: &Theme| text::Style {
-                    color: Some(VerColors::from_theme(t).text_muted),
-                }),
+fn session_header<'a>(
+    title: String,
+    badge: Element<'a, SessionViewMessage>,
+    subtitle: &'static str,
+    copy_log: impl Fn() -> String + 'a,
+    action: Element<'a, SessionViewMessage>,
+) -> Element<'a, SessionViewMessage> {
+    column![
+        row![
+            container(
+                text(title)
+                    .size(20)
+                    .font(theme::SEMIBOLD)
+                    .wrapping(text::Wrapping::None)
+            )
+            .width(Length::Fill)
+            .clip(true),
+            badge,
         ]
-        .spacing(4),
-        space::horizontal(),
+        .spacing(10)
+        .align_y(Vertical::Center),
+        text(subtitle).size(12).style(theme::muted_text),
         row![
             button(
                 row![icon(IconKind::Copy, 14.0), text("Copy Log").size(12)]
                     .spacing(5)
                     .align_y(Vertical::Center)
             )
-            .on_press(SessionViewMessage::CopyLog(session.log_text.clone()))
+            .on_press_with(move || SessionViewMessage::CopyLog(copy_log()))
             .padding([8, 12])
             .style(theme::secondary_button),
             button(
-                row![icon(IconKind::Close, 14.0), text("Edit Settings").size(13)]
-                    .spacing(6)
-                    .align_y(Vertical::Center)
-            )
-            .on_press(SessionViewMessage::BackToEditor)
-            .padding([8, 14])
-            .style(theme::secondary_button),
-            button(
                 row![
-                    colored_icon(IconKind::Stop, 14.0, Color::WHITE),
-                    text("Disconnect").size(13)
+                    icon(IconKind::Settings, 14.0),
+                    text("Edit Settings").size(13)
                 ]
                 .spacing(6)
                 .align_y(Vertical::Center)
             )
-            .on_press(SessionViewMessage::Disconnect(session.conn_id.clone()))
+            .on_press(SessionViewMessage::BackToEditor)
             .padding([8, 14])
-            .style(theme::danger_button),
+            .style(theme::secondary_button),
+            space::horizontal(),
+            action,
         ]
         .spacing(8),
     ]
-    .align_y(Vertical::Center);
+    .spacing(8)
+    .into()
+}
 
-    let log_content = if session.log_text.is_empty() {
-        "Waiting for session output…"
-    } else {
-        session.log_text.as_str()
-    };
-
-    let log_box = container(
+fn session_log(log_content: &str) -> Element<'_, SessionViewMessage> {
+    container(
         scrollable(
             container(text(log_content).font(Font::MONOSPACE).size(12))
                 .width(Length::Fill)
@@ -573,10 +567,38 @@ pub fn view_active_session<'a>(session: &'a ActiveSession) -> Element<'a, Sessio
     )
     .width(Length::Fill)
     .height(Length::Fill)
-    .style(theme::terminal_box_container);
+    .style(theme::terminal_box_container)
+    .into()
+}
+
+pub fn view_active_session<'a>(session: &'a ActiveSession) -> Element<'a, SessionViewMessage> {
+    let header = session_header(
+        session.conn_name.clone(),
+        active_badge(),
+        "External viewer is running. Process output is captured below.",
+        || session.log_text.clone(),
+        button(
+            row![
+                colored_icon(IconKind::Stop, 14.0, Color::WHITE),
+                text("Disconnect").size(13)
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center),
+        )
+        .on_press(SessionViewMessage::Disconnect(session.conn_id.clone()))
+        .padding([8, 14])
+        .style(theme::danger_button)
+        .into(),
+    );
+
+    let log_content = if session.log_text.is_empty() {
+        "Waiting for session output…"
+    } else {
+        session.log_text.as_str()
+    };
 
     container(
-        column![header, log_box]
+        column![header, session_log(log_content)]
             .spacing(16)
             .width(Length::Fill)
             .height(Length::Fill),
@@ -589,58 +611,30 @@ pub fn view_active_session<'a>(session: &'a ActiveSession) -> Element<'a, Sessio
 }
 
 pub fn view_failed_session<'a>(failed: &'a FailedSession) -> Element<'a, SessionViewMessage> {
-    let header = row![
-        column![
-            row![
-                text(format!("Connection Failed: {}", failed.conn_name)).size(20),
-                failed_badge(),
-            ]
-            .spacing(10)
-            .align_y(Vertical::Center),
-            text("Review the error details and process output below.")
-                .size(12)
-                .style(|t: &Theme| text::Style {
-                    color: Some(VerColors::from_theme(t).text_muted),
-                }),
-        ]
-        .spacing(4),
-        space::horizontal(),
-        row![
-            button(
-                row![icon(IconKind::Copy, 14.0), text("Copy Log").size(12)]
-                    .spacing(5)
-                    .align_y(Vertical::Center)
-            )
-            .on_press(SessionViewMessage::CopyLog(if failed.log_text.is_empty() {
+    let header = session_header(
+        failed.conn_name.clone(),
+        failed_badge(),
+        "Review the error details and process output below.",
+        || {
+            if failed.log_text.is_empty() {
                 failed.reason.clone()
             } else {
                 format!("{}\n\n{}", failed.reason, failed.log_text)
-            }))
-            .padding([8, 12])
-            .style(theme::secondary_button),
-            button(
-                row![icon(IconKind::Close, 14.0), text("Edit Settings").size(13)]
-                    .spacing(6)
-                    .align_y(Vertical::Center)
-            )
-            .on_press(SessionViewMessage::BackToEditor)
-            .padding([8, 14])
-            .style(theme::secondary_button),
-            button(
-                row![
-                    colored_icon(IconKind::Play, 14.0, Color::WHITE),
-                    text("Retry").size(13)
-                ]
-                .spacing(6)
-                .align_y(Vertical::Center)
-            )
-            .on_press(SessionViewMessage::Retry(failed.conn_id.clone()))
-            .padding([8, 14])
-            .style(theme::primary_button),
-        ]
-        .spacing(8),
-    ]
-    .align_y(Vertical::Center);
+            }
+        },
+        button(
+            row![
+                colored_icon(IconKind::Play, 14.0, Color::WHITE),
+                text("Retry").size(13)
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center),
+        )
+        .on_press(SessionViewMessage::Retry(failed.conn_id.clone()))
+        .padding([8, 14])
+        .style(theme::primary_button)
+        .into(),
+    );
 
     let banner = info_banner(&failed.reason, true, None);
 
@@ -650,23 +644,7 @@ pub fn view_failed_session<'a>(failed: &'a FailedSession) -> Element<'a, Session
         failed.log_text.as_str()
     };
 
-    let log_box = container(
-        scrollable(
-            container(text(log_content).font(Font::MONOSPACE).size(12))
-                .width(Length::Fill)
-                .padding(14),
-        )
-        .anchor_bottom()
-        .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(theme::terminal_box_container);
-
-    let mut content = column![header, banner]
-        .spacing(14)
-        .width(Length::Fill)
-        .height(Length::Fill);
+    let mut content = column![banner].spacing(14).width(Length::Fill);
 
     if let Some(cert) = &failed.changed_cert {
         let mut cert_details = column![
@@ -677,60 +655,38 @@ pub fn view_failed_session<'a>(failed: &'a FailedSession) -> Element<'a, Session
             .size(13),
             text("Only trust the new certificate if this change is expected (for example, an OS reinstall or a different machine at this IP).")
                 .size(12)
-                .style(|t: &Theme| text::Style {
-                    color: Some(VerColors::from_theme(t).text_muted),
-                }),
+                .style(theme::muted_text),
         ]
         .spacing(6);
 
-        if cert.old_subject.is_some() || cert.old_thumbprint.is_some() {
-            cert_details = cert_details.push(rule::horizontal(1));
-            cert_details = cert_details.push(
+        for (label, subject, thumbprint) in [
+            ("Previous", &cert.old_subject, &cert.old_thumbprint),
+            ("New", &cert.new_subject, &cert.new_thumbprint),
+        ] {
+            if subject.is_none() && thumbprint.is_none() {
+                continue;
+            }
+            cert_details = cert_details.push(rule::horizontal(1)).push(
                 text(format!(
-                    "Previous: {}",
-                    cert.old_subject.as_deref().unwrap_or("Unknown")
+                    "{label}: {}",
+                    subject.as_deref().unwrap_or("Unknown")
                 ))
                 .size(12),
             );
-            if let Some(fp) = &cert.old_thumbprint {
+            if let Some(fp) = thumbprint {
                 cert_details = cert_details.push(
                     text(format!("Fingerprint: {}", fp))
                         .font(Font::MONOSPACE)
                         .size(11)
-                        .style(|t: &Theme| text::Style {
-                            color: Some(VerColors::from_theme(t).text_muted),
-                        }),
+                        .style(theme::muted_text),
                 );
             }
         }
 
-        if cert.new_subject.is_some() || cert.new_thumbprint.is_some() {
-            cert_details = cert_details.push(rule::horizontal(1));
-            cert_details = cert_details.push(
-                text(format!(
-                    "New: {}",
-                    cert.new_subject.as_deref().unwrap_or("Unknown")
-                ))
-                .size(12),
-            );
-            if let Some(fp) = &cert.new_thumbprint {
-                cert_details = cert_details.push(
-                    text(format!("Fingerprint: {}", fp))
-                        .font(Font::MONOSPACE)
-                        .size(11)
-                        .style(|t: &Theme| text::Style {
-                            color: Some(VerColors::from_theme(t).text_muted),
-                        }),
-                );
-            }
-        }
-
-        let cert_footer = row![
+        let cert_footer = column![
             text(format!("Cached key: {}", cert.cached_cert_path.display()))
                 .size(11)
-                .style(|t: &Theme| text::Style {
-                    color: Some(VerColors::from_theme(t).text_muted),
-                })
+                .style(theme::muted_text)
                 .width(Length::Fill),
             button(
                 row![
@@ -746,8 +702,7 @@ pub fn view_failed_session<'a>(failed: &'a FailedSession) -> Element<'a, Session
             .padding([7, 14])
             .style(theme::danger_button),
         ]
-        .spacing(10)
-        .align_y(Vertical::Center);
+        .spacing(10);
 
         let cert_card = Card::new(text("Host Certificate Changed").size(14), cert_details)
             .foot(cert_footer)
@@ -760,14 +715,26 @@ pub fn view_failed_session<'a>(failed: &'a FailedSession) -> Element<'a, Session
         content = content.push(cert_card);
     }
 
-    content = content.push(log_box);
+    // Keep the actions visible while long errors and certificate details scroll with the log.
+    content = content.push(
+        container(text(log_content).font(Font::MONOSPACE).size(12))
+            .width(Length::Fill)
+            .padding(14)
+            .style(theme::terminal_box_container),
+    );
 
-    container(content)
-        .max_width(900)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding([20, 24])
-        .into()
+    container(
+        column![
+            header,
+            scrollable(content.padding([0, 12])).height(Length::Fill)
+        ]
+        .spacing(14),
+    )
+    .max_width(900)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .padding([20, 24])
+    .into()
 }
 
 pub fn view_pending_tunnel<'a>(
@@ -781,9 +748,7 @@ pub fn view_pending_tunnel<'a>(
         text(format!("Opening SSH tunnel for {}", pending.conn_name)).size(18),
         text(format!("Connecting via {}…", pending.tunnel_host))
             .size(13)
-            .style(|t: &Theme| text::Style {
-                color: Some(VerColors::from_theme(t).text_muted),
-            }),
+            .style(theme::muted_text),
         row![
             button(text("Back to Editor").size(13))
                 .on_press(SessionViewMessage::BackToEditor)
@@ -810,6 +775,22 @@ pub fn view_pending_tunnel<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_summary_respects_utf8_boundaries_at_120_bytes() {
+        let summarize = |line: String| {
+            FailedSession::new("id".into(), "Test".into(), "Failed".into(), line).summary_line()
+        };
+
+        for (count, suffix) in [(119, "é"), (118, "界"), (117, "🚀")] {
+            let prefix = "a".repeat(count);
+            assert_eq!(summarize(format!("{prefix}{suffix}")), format!("{prefix}…"));
+        }
+
+        let exact = "界".repeat(40);
+        assert_eq!(summarize(exact.clone()), exact);
+        assert_eq!(summarize(format!("{exact}!")), format!("{exact}…"));
+    }
 
     #[test]
     fn parses_freerdp_changed_certificate_log() {

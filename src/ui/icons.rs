@@ -78,33 +78,69 @@ impl IconKind {
     }
 }
 
-pub fn icon(kind: IconKind, size: f32) -> svg::Svg<'static> {
+fn styled_icon<'a>(
+    kind: IconKind,
+    size: f32,
+    color: impl Fn(&Theme) -> Color + 'a,
+) -> svg::Svg<'a> {
     svg::Svg::new(svg::Handle::from_memory(kind.svg_bytes()))
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
-        .style(|theme: &Theme, _status| {
-            let c = VerColors::from_theme(theme);
-            svg::Style {
-                color: Some(c.text),
-            }
+        .style(move |theme, _| svg::Style {
+            color: Some(color(theme)),
         })
 }
 
-pub fn colored_icon(kind: IconKind, size: f32, color: Color) -> svg::Svg<'static> {
-    svg::Svg::new(svg::Handle::from_memory(kind.svg_bytes()))
-        .width(Length::Fixed(size))
-        .height(Length::Fixed(size))
-        .style(move |_theme: &Theme, _status| svg::Style { color: Some(color) })
+pub fn icon<'a>(kind: IconKind, size: f32) -> svg::Svg<'a> {
+    styled_icon(kind, size, |theme| VerColors::from_theme(theme).text)
 }
 
-pub fn muted_icon(kind: IconKind, size: f32) -> svg::Svg<'static> {
-    svg::Svg::new(svg::Handle::from_memory(kind.svg_bytes()))
-        .width(Length::Fixed(size))
-        .height(Length::Fixed(size))
-        .style(|theme: &Theme, _status| {
-            let c = VerColors::from_theme(theme);
-            svg::Style {
-                color: Some(c.text_muted),
+pub fn colored_icon<'a>(kind: IconKind, size: f32, color: Color) -> svg::Svg<'a> {
+    styled_icon(kind, size, move |_| color)
+}
+
+pub fn muted_icon<'a>(kind: IconKind, size: f32) -> svg::Svg<'a> {
+    styled_icon(kind, size, |theme| VerColors::from_theme(theme).text_muted)
+}
+
+pub fn accent_icon<'a>(kind: IconKind, size: f32) -> svg::Svg<'a> {
+    styled_icon(kind, size, |theme| VerColors::from_theme(theme).highlight())
+}
+
+fn protocol_color(protocol: Protocol, theme: &Theme) -> Color {
+    let c = VerColors::from_theme(theme);
+    match protocol {
+        Protocol::Ssh => c.success,
+        Protocol::Rdp | Protocol::Xrdp => c.highlight(),
+        Protocol::Vnc if c.is_dark => iced::color!(0xd7adff),
+        Protocol::Vnc => iced::color!(0x8045ad),
+        Protocol::Spice => c.warning,
+    }
+}
+
+pub fn protocol_tile<'a, M: 'a>(protocol: Protocol, size: f32) -> iced::Element<'a, M> {
+    use iced::widget::container;
+    let glyph = styled_icon(IconKind::for_protocol(protocol), size * 0.54, move |t| {
+        protocol_color(protocol, t)
+    });
+    container(glyph)
+        .center_x(size)
+        .center_y(size)
+        .style(move |theme: &Theme| {
+            let color = protocol_color(protocol, theme);
+            container::Style {
+                background: Some(iced::Background::Color(Color { a: 0.13, ..color })),
+                border: iced::border::rounded(size * 0.25),
+                ..Default::default()
             }
         })
+        .into()
+}
+
+pub fn app_logo<'a>(size: f32) -> svg::Svg<'a> {
+    svg::Svg::new(svg::Handle::from_memory(
+        include_bytes!("../../data/io.github.dawiisss.ver.svg").as_slice(),
+    ))
+    .width(size)
+    .height(size)
 }

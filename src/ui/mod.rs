@@ -11,6 +11,7 @@ pub mod session;
 pub mod shortcuts;
 pub mod sidebar;
 pub mod theme;
+pub mod updates;
 pub mod window;
 
 pub use credentials_dialog::{CredentialsMessage, CredentialsPrompt};

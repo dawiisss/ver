@@ -8,14 +8,14 @@ use iced::alignment::Vertical;
 use iced::widget::{
     button, column, container, pick_list, row, scrollable, space, text, text_input,
 };
-use iced::{Element, Length, Theme};
+use iced::{Element, Length};
 use iced_aw::Spinner;
 
-use crate::models::{Connection, Protocol};
+use crate::models::{format_host_port, Connection, Protocol};
 use crate::network::{local_ipv4_subnets, Ipv4Subnet};
 use crate::ui::components::{modal_overlay, protocol_pill};
 use crate::ui::icons::{icon, IconKind};
-use crate::ui::theme::{self, VerColors};
+use crate::ui::theme;
 
 #[derive(Debug, Clone)]
 pub enum ScanEvent {
@@ -362,12 +362,7 @@ impl DiscoveryModalState {
 
     pub fn view(&self) -> Element<'_, DiscoveryMessage> {
         let mut controls =
-            column![text(&self.description)
-                .size(12)
-                .style(|t: &Theme| text::Style {
-                    color: Some(VerColors::from_theme(t).text_muted),
-                }),]
-            .spacing(8);
+            column![text(&self.description).size(12).style(theme::muted_text),].spacing(8);
 
         if !self.interface_labels.is_empty() {
             controls = controls.push(
@@ -426,14 +421,7 @@ impl DiscoveryModalState {
                     .height(Length::Fixed(16.0)),
             );
         }
-        status_row =
-            status_row.push(
-                text(&self.status_text)
-                    .size(12)
-                    .style(|t: &Theme| text::Style {
-                        color: Some(VerColors::from_theme(t).text_muted),
-                    }),
-            );
+        status_row = status_row.push(text(&self.status_text).size(12).style(theme::muted_text));
 
         let list: Element<'_, DiscoveryMessage> = if self.dialog.discovered_services.is_empty() {
             container(
@@ -443,9 +431,7 @@ impl DiscoveryModalState {
                     "No new devices listed."
                 })
                 .size(13)
-                .style(|t: &Theme| text::Style {
-                    color: Some(VerColors::from_theme(t).text_muted),
-                }),
+                .style(theme::muted_text),
             )
             .padding(24)
             .center_x(Length::Fill)
@@ -463,11 +449,9 @@ impl DiscoveryModalState {
                                 ]
                                 .spacing(8)
                                 .align_y(Vertical::Center),
-                                text(format!("{}:{}", svc.host, svc.port)).size(11).style(
-                                    |t: &Theme| text::Style {
-                                        color: Some(VerColors::from_theme(t).text_muted),
-                                    }
-                                ),
+                                text(format_host_port(&svc.host, svc.port))
+                                    .size(11)
+                                    .style(theme::muted_text),
                             ]
                             .spacing(2)
                             .width(Length::Fill),
@@ -486,7 +470,9 @@ impl DiscoveryModalState {
                     .style(theme::surface_card_container),
                 );
             }
-            scrollable(rows).height(Length::Fixed(280.0)).into()
+            scrollable(rows.padding(iced::Padding::default().right(14)))
+                .height(Length::Fixed(280.0))
+                .into()
         };
 
         let body = column![controls, status_row, list].spacing(12);

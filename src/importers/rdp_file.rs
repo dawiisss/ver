@@ -5,7 +5,6 @@ use std::path::Path;
 use crate::importers::{parse_host_port, ImporterError};
 use crate::models::{
     format_host_port, AdvancedSettings, Connection, Protocol, RdpCertHandling, RdpColorDepth,
-    RdpSecurityProtocol,
 };
 
 /// Parses an `.rdp` file content into a VER `Connection`.
@@ -118,37 +117,19 @@ pub fn import_rdp_content(
         rdp_multimon: multimon,
         rdp_fullscreen: fullscreen,
         rdp_audio: audio,
-        vnc_viewonly: false,
-        vnc_shared: false,
         vnc_fullscreen: fullscreen,
         vnc_clipboard: clipboard,
-        vnc_color_level: crate::models::VncColorLevel::Full,
-        vnc_encoding: crate::models::VncEncodingOption::Auto,
-        vnc_compress_level: 0,
-        vnc_quality_level: 0,
         clipboard_sharing: clipboard,
         color_depth: 32,
         rdp_color_depth,
         rdp_cert_handling,
-        rdp_security: RdpSecurityProtocol::Auto,
         spice_fullscreen: fullscreen,
-        spice_usb_redirect: false,
         spice_scale_to_window: true,
         rdp_domain: domain,
         rdp_gateway: gateway,
         rdp_shared_folder: shared_folder,
         rdp_dynamic_resolution: custom_res.is_empty(),
         rdp_custom_resolution: custom_res,
-        rdp_network_profile: crate::models::RdpNetworkProfile::Auto,
-        rdp_disable_wallpaper: false,
-        rdp_disable_themes: false,
-        rdp_disable_animations: false,
-        rdp_glyph_cache: true,
-        rdp_microphone: false,
-        rdp_usb_redirect: false,
-        rdp_smooth_fonts: true,
-        rdp_desktop_composition: true,
-        rdp_hw_accel: false,
         ..Default::default()
     };
 

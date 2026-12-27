@@ -1,4 +1,14 @@
 fn main() {
+    // A mismatched tag would keep offering the same update after a restart.
+    println!("cargo:rerun-if-env-changed=VER_RELEASE_TAG");
+    if let Ok(tag) = std::env::var("VER_RELEASE_TAG") {
+        assert_eq!(
+            tag,
+            concat!("v", env!("CARGO_PKG_VERSION")),
+            "Release tag must match Cargo.toml"
+        );
+    }
+
     #[cfg(windows)]
     {
         println!("cargo:rerun-if-changed=data/io.github.dawiisss.ver.ico");

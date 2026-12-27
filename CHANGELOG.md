@@ -7,7 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [2.1.0] - 2026-12-27
+
+### Added
+- Check for stable GitHub releases from **Preferences → Software updates** or **About VER**. Startup checks are off by default. When a newer version is available, the toolbar shows **Update**.
+- **Install update** supports x86-64 release builds at `~/.local/bin/ver`, user-owned AppImages in the home directory, and writable Windows portable copies named `ver.exe`. Other installations can use **View release** or their package manager.
+- Downloads start only when you choose to install. VER checks the package size, GitHub-provided SHA-256 checksum, and executable format before replacement. Finish your sessions, quit VER with `Ctrl+Q`, and reopen it to use the new version.
+- Use `Tab` and `Shift+Tab` to move between fields, `Enter` to select the first search result, and `Esc` to close a dialog or clear the search filter.
+
+### Changed
+- Reorganized the sidebar and connection editor, labeled **Quick Connect** and **Discover**, and refreshed both themes.
+- **New** starts a draft that stays in memory until you save it. VER asks before discarding edits when you switch profiles or quit.
+- Consolidated connection setup, session retries, profile loading, and shared UI controls. Session logs are now copied only when you click **Copy Log**.
+- Release builds now reject tags that disagree with the version in `Cargo.toml`, preventing repeated update prompts after installation.
+
+### Fixed
+- Fixed a crash caused by truncating a session error message in the middle of a multibyte Unicode character.
+- Kept **Copy Log**, **Edit Settings**, and **Retry** visible at the minimum window size and improved the contrast of dialog close buttons in light mode.
+- Prevented delayed keyring reads from overwriting newly typed passwords and delayed reachability checks from showing the previous host's status.
+- VER now reports errors when saving preferences or updating a password in the system keyring.
 
 ## [2.0.0] - 2026-12-26
 

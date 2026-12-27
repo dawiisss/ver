@@ -1,9 +1,9 @@
 use iced::alignment::Vertical;
 use iced::widget::{button, column, container, row, rule, scrollable, space, text};
-use iced::{Alignment, Element, Length, Theme};
+use iced::{Element, Length};
 
 use crate::ui::components::modal_overlay;
-use crate::ui::theme::{self, VerColors};
+use crate::ui::theme;
 
 pub struct ShortcutsDialog;
 
@@ -12,6 +12,8 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("New Connection", "Ctrl + N"),
     ("Save Connection", "Ctrl + S"),
     ("Search Connections", "Ctrl + F"),
+    ("Select First Search Result", "Enter in search"),
+    ("Move Between Fields", "Tab / Shift + Tab"),
     ("Navigate Connections", "Up / Down"),
     ("Preferences", "Ctrl + ,"),
     ("Network Discovery", "Ctrl + D"),
@@ -22,7 +24,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Pin / Unpin Selected", "Ctrl + P"),
     ("Delete Selected", "Delete"),
     ("Keyboard Shortcuts", "F1 / Ctrl + ?"),
-    ("Close Dialog", "Escape"),
+    ("Close Dialog or Clear Search", "Escape"),
     ("Quit VER", "Ctrl + Q"),
 ];
 
@@ -58,40 +60,6 @@ impl ShortcutsDialog {
             body.into(),
             Some(footer.into()),
             460.0,
-            on_close,
-        )
-    }
-
-    pub fn view_about<Message: Clone + 'static>(on_close: Message) -> Element<'static, Message> {
-        let body = column![
-            text("VER — Very Easy Remote Manager").size(18),
-            text(format!("Version {}", env!("CARGO_PKG_VERSION")))
-                .size(13)
-                .style(|t: &Theme| text::Style {
-                    color: Some(VerColors::from_theme(t).text_muted),
-                }),
-            text("Fast, lightweight remote connection manager in Rust & Iced supporting RDP, XRDP, VNC, SSH, and SPICE.")
-                .size(13),
-            text("License: MIT").size(12).style(|t: &Theme| text::Style {
-                color: Some(VerColors::from_theme(t).text_muted),
-            }),
-        ]
-        .spacing(10)
-        .align_x(Alignment::Start);
-
-        let footer = row![
-            space::horizontal(),
-            button(text("Close").size(13))
-                .on_press(on_close.clone())
-                .padding([8, 16])
-                .style(theme::primary_button),
-        ];
-
-        modal_overlay(
-            "About VER",
-            body.into(),
-            Some(footer.into()),
-            420.0,
             on_close,
         )
     }

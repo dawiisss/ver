@@ -70,71 +70,59 @@ pub fn build_windows_tunnel_args(
     conn: &Connection,
     local_port: u16,
 ) -> Result<Vec<String>, String> {
-    let gateway = SshDestination::parse(&conn.advanced_settings.ssh_tunnel_host)
-        .map_err(|err| format!("SSH tunnel: {}", err))?;
-    let mut args: Vec<String> = [
-        "-N",
-        "-o",
-        "ExitOnForwardFailure=yes",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-        "-o",
-        "ServerAliveInterval=30",
-        "-L",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
-    args.push(format!(
-        "127.0.0.1:{}:{}",
-        local_port,
-        format_host_port(&conn.host, conn.resolve_port())
-    ));
-    if let Some(port) = gateway.port {
-        args.extend(["-p".to_string(), port.to_string()]);
-    }
-    super::push_identity(&mut args, &conn.advanced_settings.ssh_tunnel_identity_file);
-    args.extend(["--".to_string(), gateway.target()]);
-    Ok(args)
+    tunnel_args(conn, &format!("127.0.0.1:{local_port}"), None)
 }
 
 /// Forward only the configured destination to a socket in a private directory.
 pub fn build_tunnel_args(conn: &Connection, socket: &Path) -> Result<Vec<String>, String> {
-    let gateway = SshDestination::parse(&conn.advanced_settings.ssh_tunnel_host)
-        .map_err(|err| format!("SSH tunnel: {}", err))?;
     let control = socket.with_file_name("control");
     let socket = socket
         .to_str()
         .ok_or("SSH tunnel socket path is not valid UTF-8")?;
-    let mut args: Vec<String> = [
-        "-N",
-        "-M",
-        "-S",
-        control
-            .to_str()
-            .ok_or("SSH control socket path is not valid UTF-8")?,
-        "-o",
-        "ControlPersist=no",
-        "-o",
-        "ForkAfterAuthentication=no",
-        "-o",
-        "ExitOnForwardFailure=yes",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-        "-o",
-        "ServerAliveInterval=30",
-        "-L",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
+    let control = control
+        .to_str()
+        .ok_or("SSH control socket path is not valid UTF-8")?;
+    tunnel_args(conn, socket, Some(control))
+}
+
+fn tunnel_args(
+    conn: &Connection,
+    bind: &str,
+    control: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let gateway = SshDestination::parse(&conn.advanced_settings.ssh_tunnel_host)
+        .map_err(|err| format!("SSH tunnel: {}", err))?;
+    let mut args = vec!["-N".to_string()];
+    if let Some(control) = control {
+        args.extend(
+            [
+                "-M",
+                "-S",
+                control,
+                "-o",
+                "ControlPersist=no",
+                "-o",
+                "ForkAfterAuthentication=no",
+            ]
+            .map(str::to_string),
+        );
+    }
+    args.extend(
+        [
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            "ServerAliveInterval=30",
+            "-L",
+        ]
+        .map(str::to_string),
+    );
     args.push(format!(
-        "{}:{}",
-        socket,
+        "{bind}:{}",
         format_host_port(&conn.host, conn.resolve_port())
     ));
     if let Some(port) = gateway.port {
@@ -168,6 +156,33 @@ pub(crate) fn open_ssh_tunnel_cancellable(
     }
 }
 
+fn validate_tunnel(conn: &Connection, cancelled: &AtomicBool) -> Result<(), String> {
+    check_launch_host(conn)?;
+    conn.validate_fields()?;
+    let rdp = matches!(conn.protocol, Protocol::Rdp | Protocol::Xrdp);
+    if rdp && !conn.advanced_settings.rdp_gateway.trim().is_empty() {
+        return Err("Choose either an SSH tunnel or an RD Gateway for this connection.".into());
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Err("SSH tunnel cancelled".into());
+    }
+    Ok(())
+}
+
+fn tunnel_failure(gateway: &str, status: std::process::ExitStatus, diagnostics: &str) -> String {
+    let message = diagnostics
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("Warning: Permanently added"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if message.is_empty() {
+        format!("SSH tunnel through {} exited ({})", gateway, status)
+    } else {
+        format!("SSH tunnel through {} failed: {}", gateway, message)
+    }
+}
+
 #[cfg(windows)]
 fn open_ssh_tunnel_windows(
     conn: &Connection,
@@ -179,15 +194,7 @@ fn open_ssh_tunnel_windows(
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    check_launch_host(conn)?;
-    conn.validate_fields()?;
-    let rdp = matches!(conn.protocol, Protocol::Rdp | Protocol::Xrdp);
-    if rdp && !conn.advanced_settings.rdp_gateway.trim().is_empty() {
-        return Err("Choose either an SSH tunnel or an RD Gateway for this connection.".into());
-    }
-    if cancelled.load(Ordering::Acquire) {
-        return Err("SSH tunnel cancelled".into());
-    }
+    validate_tunnel(conn, cancelled)?;
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .map_err(|err| format!("Could not reserve local port for SSH tunnel: {}", err))?;
@@ -217,17 +224,7 @@ fn open_ssh_tunnel_windows(
             if let Some(mut err_pipe) = tunnel.take_stderr() {
                 let _ = err_pipe.read_to_string(&mut diagnostics);
             }
-            let message = diagnostics
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty() && !line.starts_with("Warning: Permanently added"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(if message.is_empty() {
-                format!("SSH tunnel through {} exited ({})", gateway, status)
-            } else {
-                format!("SSH tunnel through {} failed: {}", gateway, message)
-            });
+            return Err(tunnel_failure(gateway, status, &diagnostics));
         }
         if StdTcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok() {
             return Ok(tunnel);
@@ -258,15 +255,7 @@ fn open_ssh_tunnel_with(
     timeout: Duration,
     cancelled: &AtomicBool,
 ) -> Result<SshTunnel, String> {
-    check_launch_host(conn)?;
-    conn.validate_fields()?;
-    let rdp = matches!(conn.protocol, Protocol::Rdp | Protocol::Xrdp);
-    if rdp && !conn.advanced_settings.rdp_gateway.trim().is_empty() {
-        return Err("Choose either an SSH tunnel or an RD Gateway for this connection.".into());
-    }
-    if cancelled.load(Ordering::Acquire) {
-        return Err("SSH tunnel cancelled".into());
-    }
+    validate_tunnel(conn, cancelled)?;
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .map_err(|err| format!("Could not bind SSH tunnel listener: {}", err))?;
@@ -307,17 +296,11 @@ fn open_ssh_tunnel_with(
             diagnostics.extend_from_slice(&chunk[..count.min(available)]);
         }
         if let Some(status) = exit {
-            let message = String::from_utf8_lossy(&diagnostics)
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty() && !line.starts_with("Warning: Permanently added"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(if message.is_empty() {
-                format!("SSH tunnel through {} exited ({})", gateway, status)
-            } else {
-                format!("SSH tunnel through {} failed: {}", gateway, message)
-            });
+            return Err(tunnel_failure(
+                gateway,
+                status,
+                &String::from_utf8_lossy(&diagnostics),
+            ));
         }
 
         // OpenSSH publishes the control socket after authenticating and starting its forwards.
@@ -328,7 +311,8 @@ fn open_ssh_tunnel_with(
         }) {
             set_nonblocking(&stderr, false).map_err(|err| err.to_string())?;
             tunnel.child.stderr = Some(stderr);
-            let authority = rdp.then(|| format_host_port(&conn.host, conn.resolve_port()));
+            let authority = matches!(conn.protocol, Protocol::Rdp | Protocol::Xrdp)
+                .then(|| format_host_port(&conn.host, conn.resolve_port()));
             tunnel.relay = Some(
                 ViewerRelay::start(listener, socket, authority)
                     .map_err(|err| format!("Could not start SSH tunnel relay: {}", err))?,

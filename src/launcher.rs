@@ -388,6 +388,31 @@ fn shell_escape(arg: &str) -> String {
     }
 }
 
+/// Capture viewer output for the session log and isolate the process group on Unix.
+fn viewer_command(binary: impl AsRef<std::ffi::OsStr>, pipe_stdin: bool) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.stdin(if pipe_stdin {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd
+}
+
+pub(crate) fn tunnel_target(conn: &Connection, local_port: u16) -> Connection {
+    let mut local = conn.clone();
+    local.host = "127.0.0.1".into();
+    local.port = local_port;
+    local
+}
+
 /// Construct a configured `std::process::Command` for launching a specific terminal emulator.
 pub fn build_terminal_command(
     term_name: &str,
@@ -395,7 +420,7 @@ pub fn build_terminal_command(
     identity_file: Option<&str>,
 ) -> Command {
     let ssh_args = build_ssh_args_with_identity(conn, identity_file);
-    let mut cmd = Command::new(term_name);
+    let mut cmd = viewer_command(term_name, false);
 
     match term_name {
         "ptyxis" => {
@@ -432,16 +457,6 @@ pub fn build_terminal_command(
         }
     }
 
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -460,17 +475,8 @@ pub fn build_terminal_command(
 /// Build `.rdp` file content tailored for Windows `mstsc.exe`, optionally overriding the target
 /// address when routing through a local SSH tunnel port.
 pub fn build_mstsc_rdp_content(conn: &Connection, tunnel_port: Option<u16>) -> String {
-    let mut effective = conn.clone();
-    if let Some(local_port) = tunnel_port {
-        effective.host = "127.0.0.1".to_string();
-        effective.port = local_port;
-    }
-    let mut content = crate::importers::export_rdp_file(&effective);
-    let domain = conn.advanced_settings.rdp_domain.trim();
-    if !domain.is_empty() && !content.contains("domain:s:") {
-        content.push_str(&format!("domain:s:{}\r\n", domain));
-    }
-    content
+    let local = tunnel_port.map(|port| tunnel_target(conn, port));
+    crate::importers::export_rdp_file(local.as_ref().unwrap_or(conn))
 }
 
 /// Spawns an RDP session (`xfreerdp3` on Linux; `wfreerdp`/`mstsc.exe` on Windows).
@@ -487,21 +493,26 @@ pub(crate) fn launch_rdp_with_proxy(
     check_launch_host(conn)?;
     conn.advanced_settings.validate_rdp_gateway()?;
     let password = password.filter(|pass| !pass.is_empty());
-    let mut child = rdp_command(conn, password.is_some(), proxy_port)
-        .spawn()
-        .map_err(|e| format!("Failed to spawn xfreerdp3 process: {}", e))?;
+    let cmd = rdp_command(conn, password.is_some(), proxy_port);
+    spawn_freerdp(cmd, password)
+}
 
-    if let Some(pass) = password {
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            if let Err(error) = writeln!(stdin, "{}", pass) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("Failed to send RDP credentials: {}", error));
-            }
+fn spawn_freerdp(mut cmd: Command, password: Option<&str>) -> Result<Child, String> {
+    use std::io::Write;
+    let mut child = cmd.spawn().map_err(|e| {
+        format!(
+            "Failed to spawn {} process: {}",
+            cmd.get_program().to_string_lossy(),
+            e
+        )
+    })?;
+    if let (Some(pass), Some(mut stdin)) = (password, child.stdin.take()) {
+        if let Err(error) = writeln!(stdin, "{}", pass) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("Failed to send RDP credentials: {}", error));
         }
     }
-
     Ok(child)
 }
 
@@ -520,30 +531,11 @@ pub(crate) fn launch_rdp_with_proxy(
     let wfreerdp_bin =
         find_binary_in_path("wfreerdp3.exe").or_else(|| find_binary_in_path("wfreerdp.exe"));
     if let (Some(bin), Some(pass)) = (wfreerdp_bin, password) {
-        let mut effective = conn.clone();
-        if let Some(local_port) = tunnel_port {
-            effective.host = "127.0.0.1".to_string();
-            effective.port = local_port;
-        }
-        let mut args = build_rdp_args(&effective, None);
-        args.push("/from-stdin:force".to_string());
-        let mut cmd = Command::new(&bin);
-        cmd.args(&args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to spawn {} process: {}", bin.display(), e))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            if let Err(error) = writeln!(stdin, "{}", pass) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("Failed to send RDP credentials: {}", error));
-            }
-        }
-        return Ok(child);
+        let local = tunnel_port.map(|port| tunnel_target(conn, port));
+        let mut cmd = viewer_command(bin, true);
+        cmd.args(build_rdp_args(local.as_ref().unwrap_or(conn), None))
+            .arg("/from-stdin:force");
+        return spawn_freerdp(cmd, Some(pass));
     }
 
     // Native Windows default: launch mstsc.exe with a temporary .rdp profile (no password in file).
@@ -552,11 +544,8 @@ pub(crate) fn launch_rdp_with_proxy(
     std::fs::write(&temp_path, rdp_content)
         .map_err(|e| format!("Failed to write temporary .rdp file: {}", e))?;
 
-    let child = Command::new("mstsc.exe")
+    let child = viewer_command("mstsc.exe", false)
         .arg(&temp_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| {
             let _ = std::fs::remove_file(&temp_path);
@@ -575,7 +564,7 @@ pub(crate) fn launch_rdp_with_proxy(
 #[cfg(not(windows))]
 fn rdp_command(conn: &Connection, has_password: bool, proxy_port: Option<u16>) -> Command {
     let mut args = build_rdp_args(conn, None);
-    let mut cmd = Command::new("xfreerdp3");
+    let mut cmd = viewer_command("xfreerdp3", has_password);
     if let Some(port) = proxy_port {
         args.push(format!("/proxy:http://127.0.0.1:{}", port));
         // FreeRDP can bypass an explicit proxy if the server is listed in NO_PROXY.
@@ -585,21 +574,7 @@ fn rdp_command(conn: &Connection, has_password: bool, proxy_port: Option<u16>) -
         args.push("/from-stdin:force".to_string());
     }
 
-    cmd.args(&args)
-        .stdin(if has_password {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-
+    cmd.args(args);
     cmd
 }
 
@@ -724,17 +699,8 @@ pub fn launch_vnc_with_binary(
 ) -> Result<Child, String> {
     check_launch_host(conn)?;
 
-    let mut cmd = Command::new(vncviewer_bin);
-    cmd.args(build_vnc_args(conn))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    let mut cmd = viewer_command(vncviewer_bin, false);
+    cmd.args(build_vnc_args(conn));
 
     // Keep the anonymous file open through spawn. The viewer owns the inherited descriptor
     // for reconnects, and the kernel releases it even if VER quits first.
@@ -746,10 +712,6 @@ pub fn launch_vnc_with_binary(
     cmd.spawn()
         .map_err(|err| format!("Failed to spawn {} process: {}", vncviewer_bin, err))
 }
-
-#[cfg(unix)]
-#[allow(dead_code)]
-struct VncPasswordGuard(std::fs::File);
 
 #[cfg(windows)]
 struct VncPasswordGuard(PathBuf);
@@ -765,19 +727,29 @@ impl Drop for VncPasswordGuard {
     }
 }
 
-#[cfg(unix)]
-fn configure_vnc_password(cmd: &mut Command, password: &str) -> Result<VncPasswordGuard, String> {
-    use std::io::{Seek, Write};
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::process::CommandExt;
+#[cfg(any(unix, windows))]
+fn encode_vnc_password(password: &str) -> Result<Vec<u8>, String> {
+    use std::io::Write;
 
-    let mut encoder = Command::new("vncpasswd")
+    let binary = if cfg!(windows) {
+        "vncpasswd.exe"
+    } else {
+        "vncpasswd"
+    };
+    let mut command = Command::new(binary);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut encoder = command
         .arg("-f")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|err| format!("Could not start TigerVNC's vncpasswd: {}", err))?;
+        .map_err(|err| format!("Could not start TigerVNC's {binary}: {err}"))?;
     let wrote_password = writeln!(
         encoder.stdin.take().expect("vncpasswd has piped stdin"),
         "{}",
@@ -785,12 +757,23 @@ fn configure_vnc_password(cmd: &mut Command, password: &str) -> Result<VncPasswo
     );
     let output = encoder
         .wait_with_output()
-        .map_err(|err| format!("vncpasswd failed: {}", err))?;
-    wrote_password.map_err(|err| format!("Could not send password to vncpasswd: {}", err))?;
+        .map_err(|err| format!("{binary} failed: {err}"))?;
+    wrote_password.map_err(|err| format!("Could not send password to {binary}: {err}"))?;
     if !output.status.success() || output.stdout.is_empty() {
-        return Err("vncpasswd failed to generate an obfuscated password".into());
+        return Err(format!(
+            "{binary} failed to generate an obfuscated password"
+        ));
     }
+    Ok(output.stdout)
+}
 
+#[cfg(unix)]
+fn configure_vnc_password(cmd: &mut Command, password: &str) -> Result<std::fs::File, String> {
+    use std::io::{Seek, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
+
+    let encoded = encode_vnc_password(password)?;
     // SAFETY: the name is a terminated C string and a successful call returns a new fd.
     let fd = unsafe { libc::memfd_create(c"ver-vnc-password".as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {
@@ -807,7 +790,7 @@ fn configure_vnc_password(cmd: &mut Command, password: &str) -> Result<VncPasswo
             std::io::Error::last_os_error()
         ));
     }
-    file.write_all(&output.stdout)
+    file.write_all(&encoded)
         .and_then(|_| file.rewind())
         .map_err(|err| format!("Could not write VNC password buffer: {}", err))?;
 
@@ -822,38 +805,14 @@ fn configure_vnc_password(cmd: &mut Command, password: &str) -> Result<VncPasswo
             Ok(())
         });
     }
-    Ok(VncPasswordGuard(file))
+    Ok(file)
 }
 
 #[cfg(windows)]
 fn configure_vnc_password(cmd: &mut Command, password: &str) -> Result<VncPasswordGuard, String> {
-    use std::io::Write;
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let mut encoder = Command::new("vncpasswd.exe")
-        .arg("-f")
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| format!("Could not start TigerVNC's vncpasswd.exe: {}", err))?;
-    let wrote_password = writeln!(
-        encoder.stdin.take().expect("vncpasswd has piped stdin"),
-        "{}",
-        password
-    );
-    let output = encoder
-        .wait_with_output()
-        .map_err(|err| format!("vncpasswd.exe failed: {}", err))?;
-    wrote_password.map_err(|err| format!("Could not send password to vncpasswd.exe: {}", err))?;
-    if !output.status.success() || output.stdout.is_empty() {
-        return Err("vncpasswd.exe failed to generate an obfuscated password".into());
-    }
-
+    let encoded = encode_vnc_password(password)?;
     let path = env::temp_dir().join(format!("ver-vnc-{}.pwd", uuid::Uuid::new_v4()));
-    std::fs::write(&path, &output.stdout)
+    std::fs::write(&path, encoded)
         .map_err(|err| format!("Could not write VNC password file: {}", err))?;
     cmd.arg("-passwd").arg(&path);
     Ok(VncPasswordGuard(path))
@@ -918,21 +877,8 @@ fn spice_command(conn: &Connection, has_password: bool, binary: &str) -> Command
         // remote-viewer accepts a connection settings file from stdin with URI '-'.
         *args.last_mut().expect("SPICE arguments include a URI") = "-".into();
     }
-    let mut cmd = Command::new(binary);
-    cmd.env_remove("SPICE_PASSWORD")
-        .args(args)
-        .stdin(if has_password {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    let mut cmd = viewer_command(binary, has_password);
+    cmd.env_remove("SPICE_PASSWORD").args(args);
     cmd
 }
 

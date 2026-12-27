@@ -2,14 +2,14 @@ use std::collections::HashMap;
 
 use iced::alignment::Vertical;
 use iced::widget::{
-    button, column, container, mouse_area, row, rule, scrollable, space, text, text_input,
+    button, column, container, mouse_area, row, rule, scrollable, space, text, text_input, tooltip,
 };
 use iced::{Element, Length, Theme};
 
-use crate::models::{Connection, Protocol};
+use crate::models::{format_host_port, Connection, Protocol};
 use crate::prober::HostStatus;
 use crate::ui::components::{active_badge, failed_badge, status_dot};
-use crate::ui::icons::{colored_icon, icon, muted_icon, IconKind};
+use crate::ui::icons::{colored_icon, muted_icon, protocol_tile, IconKind};
 use crate::ui::session::{ActiveSession, FailedSession, PendingTunnel};
 use crate::ui::theme::{self, VerColors};
 
@@ -49,21 +49,46 @@ pub fn protocol_icon_kind(proto: Protocol) -> IconKind {
 }
 
 pub fn matches_query(conn: &Connection, query: &str) -> bool {
-    let q = query.trim().to_lowercase();
+    matches_normalized_query(conn, &query.trim().to_lowercase())
+}
+
+pub(super) fn filtered_connections<'a>(
+    connections: &'a [Connection],
+    query: &str,
+) -> Vec<&'a Connection> {
+    let query = query.trim().to_lowercase();
+    connections
+        .iter()
+        .filter(|c| matches_normalized_query(c, &query))
+        .collect()
+}
+
+pub(super) fn visible_connections<'a>(
+    connections: &'a [Connection],
+    query: &str,
+) -> Vec<&'a Connection> {
+    let mut visible = filtered_connections(connections, query);
+    visible.sort_by(|a, b| compare_connections(a, b));
+    visible
+}
+
+fn matches_normalized_query(conn: &Connection, q: &str) -> bool {
     if q.is_empty() {
         return true;
     }
-    conn.name.to_lowercase().contains(&q)
-        || conn.host.to_lowercase().contains(&q)
-        || conn.effective_group().to_lowercase().contains(&q)
-        || conn.protocol.as_str().to_lowercase().contains(&q)
-        || conn.username.to_lowercase().contains(&q)
+    conn.name.to_lowercase().contains(q)
+        || conn.host.to_lowercase().contains(q)
+        || conn.effective_group().to_lowercase().contains(q)
+        || conn.protocol.as_str().contains(q)
+        || conn.username.to_lowercase().contains(q)
 }
 
 #[derive(Debug, Clone)]
 pub enum SidebarMessage {
     SearchChanged(String),
     ClearSearch,
+    SelectFirst,
+    Refresh,
     Select(String),
     Connect(String),
     TogglePin(String),
@@ -80,16 +105,43 @@ pub fn view<'a>(
     failed_sessions: &'a HashMap<String, FailedSession>,
     pending_tunnels: &'a HashMap<String, PendingTunnel>,
 ) -> Element<'a, SidebarMessage> {
-    let mut visible: Vec<&Connection> = connections
-        .iter()
-        .filter(|c| matches_query(c, search_query))
-        .collect();
-    visible.sort_by(|a, b| compare_connections(a, b));
+    let visible = visible_connections(connections, search_query);
 
+    let total = connections.len();
+    let count = if search_query.trim().is_empty() {
+        total.to_string()
+    } else {
+        format!("{} of {total}", visible.len())
+    };
+    let heading = row![
+        text("Connections").size(16).font(theme::SEMIBOLD),
+        text(count).size(12).style(theme::muted_text),
+        space::horizontal(),
+        tooltip(
+            button(
+                row![
+                    colored_icon(IconKind::Plus, 15.0, iced::Color::WHITE),
+                    text("New").size(13).font(theme::SEMIBOLD)
+                ]
+                .spacing(5)
+                .align_y(Vertical::Center)
+            )
+            .on_press(SidebarMessage::NewConnection)
+            .padding([7, 11])
+            .style(theme::primary_button),
+            text("New connection (Ctrl+N)").size(12),
+            tooltip::Position::Bottom
+        )
+        .padding(6)
+        .style(theme::surface_card_container)
+    ]
+    .align_y(Vertical::Center)
+    .spacing(7);
     let search_bar = row![
-        text_input("Search connections (Ctrl+F)...", search_query)
+        text_input("Search connections   ·   Ctrl+F", search_query)
             .id(search_input_id())
             .on_input(SidebarMessage::SearchChanged)
+            .on_submit(SidebarMessage::SelectFirst)
             .padding([7, 10])
             .size(13)
             .width(Length::Fill)
@@ -110,18 +162,21 @@ pub fn view<'a>(
 
     let list_content: Element<'a, SidebarMessage> = if visible.is_empty() {
         let msg = if connections.is_empty() {
-            "No connections yet.\nClick + or press Ctrl+N to add one."
+            "Saved connections will appear here."
         } else {
             "No connections match your search."
         };
-        container(text(msg).size(13).style(|t: &Theme| text::Style {
-            color: Some(VerColors::from_theme(t).text_muted),
-        }))
-        .padding(20)
-        .width(Length::Fill)
-        .into()
+        container(text(msg).size(13).style(theme::muted_text))
+            .padding(20)
+            .width(Length::Fill)
+            .into()
     } else {
-        let mut items = column![].spacing(4).padding([4, 8]);
+        let mut items = column![].spacing(3).padding(iced::Padding {
+            left: 9.0,
+            right: 13.0,
+            top: 0.0,
+            bottom: 10.0,
+        });
         let mut current_section: Option<&str> = None;
 
         for conn in visible {
@@ -130,11 +185,12 @@ pub fn view<'a>(
                 if current_section.is_some() {
                     items = items.push(space().height(Length::Fixed(6.0)));
                 }
-                let header = container(text(section.to_uppercase()).size(11).style(|t: &Theme| {
-                    text::Style {
-                        color: Some(VerColors::from_theme(t).text_muted),
-                    }
-                }))
+                let header = container(
+                    text(section.to_uppercase())
+                        .font(theme::SEMIBOLD)
+                        .size(11)
+                        .style(theme::muted_text),
+                )
                 .padding([4, 8]);
                 items = items.push(header);
                 current_section = Some(section);
@@ -147,31 +203,34 @@ pub fn view<'a>(
             let status = host_statuses.get(&conn.id).unwrap_or(&HostStatus::Unknown);
 
             let subtitle = if conn.host.is_empty() {
-                conn.protocol.as_str().to_string()
+                conn.protocol.to_string()
             } else {
                 format!(
-                    "{} · {}:{}",
-                    conn.protocol.as_str(),
-                    conn.host,
-                    conn.resolve_port()
+                    "{}  ·  {}",
+                    conn.protocol,
+                    format_host_port(&conn.host, conn.resolve_port())
                 )
             };
 
             let display_name = if conn.name.trim().is_empty() {
-                "Untitled Connection".to_string()
+                "Untitled Connection"
             } else {
-                conn.name.clone()
+                conn.name.as_str()
             };
 
             let mut row_line = row![
-                icon(protocol_icon_kind(conn.protocol), 17.0),
+                protocol_tile(conn.protocol, 32.0),
                 column![
-                    text(display_name).size(13),
-                    text(subtitle).size(11).style(|t: &Theme| text::Style {
-                        color: Some(VerColors::from_theme(t).text_muted),
-                    }),
+                    text(display_name)
+                        .size(14)
+                        .font(theme::SEMIBOLD)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    text(subtitle)
+                        .size(12)
+                        .style(theme::muted_text)
+                        .wrapping(text::Wrapping::WordOrGlyph),
                 ]
-                .spacing(2)
+                .spacing(3)
                 .width(Length::Fill),
             ]
             .spacing(10)
@@ -197,14 +256,17 @@ pub fn view<'a>(
 
             row_line = row_line.push(status_dot(status));
 
-            let row_btn = mouse_area(
-                button(row_line)
-                    .on_press(SidebarMessage::Select(conn.id.clone()))
-                    .padding([8, 10])
-                    .width(Length::Fill)
-                    .style(theme::sidebar_row_button(is_selected)),
+            // Handle both clicks in the inner area so the button cannot swallow double-clicks.
+            let select = SidebarMessage::Select(conn.id.clone());
+            let row_btn = button(
+                mouse_area(container(row_line).padding([9, 10]).width(Length::Fill))
+                    .on_press(select.clone())
+                    .on_double_click(SidebarMessage::Connect(conn.id.clone())),
             )
-            .on_double_click(SidebarMessage::Connect(conn.id.clone()));
+            .on_press(select)
+            .padding(0)
+            .width(Length::Fill)
+            .style(theme::sidebar_row_button(is_selected));
 
             items = items.push(row_btn);
         }
@@ -212,42 +274,46 @@ pub fn view<'a>(
         scrollable(items).height(Length::Fill).into()
     };
 
-    let footer = container(
-        row![
-            text(format!(
-                "{} connection{}",
-                connections.len(),
-                if connections.len() == 1 { "" } else { "s" }
-            ))
-            .size(11)
-            .style(|t: &Theme| text::Style {
-                color: Some(VerColors::from_theme(t).text_muted),
-            }),
-            space::horizontal(),
+    let online = connections
+        .iter()
+        .filter(|c| host_statuses.get(&c.id).is_some_and(HostStatus::is_online))
+        .count();
+    let footer = row![
+        text(format!("{online} online"))
+            .size(12)
+            .style(theme::muted_text),
+        space::horizontal(),
+        tooltip(
             button(
-                row![icon(IconKind::Plus, 13.0), text("New").size(12)]
-                    .spacing(4)
-                    .align_y(Vertical::Center)
+                row![
+                    muted_icon(IconKind::Refresh, 14.0),
+                    text("Refresh").size(12)
+                ]
+                .spacing(6)
+                .align_y(Vertical::Center)
             )
-            .on_press(SidebarMessage::NewConnection)
-            .padding([5, 10])
-            .style(theme::secondary_button),
-        ]
-        .align_y(Vertical::Center),
-    )
-    .padding([8, 12]);
-
+            .padding([7, 9])
+            .style(theme::ghost_button)
+            .on_press(SidebarMessage::Refresh),
+            text("Check reachability (F5)").size(12),
+            tooltip::Position::Top
+        )
+        .padding(6)
+        .style(theme::surface_card_container),
+    ]
+    .align_y(Vertical::Center);
     container(
         column![
-            container(search_bar).padding([10, 10]),
+            container(column![heading, search_bar].spacing(12)).padding([16, 14]),
+            container(list_content)
+                .width(Length::Fill)
+                .height(Length::Fill),
             rule::horizontal(1),
-            list_content,
-            rule::horizontal(1),
-            footer,
+            container(footer).padding([8, 15]),
         ]
         .height(Length::Fill),
     )
-    .width(Length::Fixed(290.0))
+    .width(Length::Fixed(296.0))
     .height(Length::Fill)
     .style(theme::sidebar_container)
     .into()

@@ -86,41 +86,47 @@ fn backup_corrupt_file(path: &Path) {
     }
 }
 
-/// Loads connections from a specific file path.
-/// Returns an empty vector if the file does not exist.
-/// Automatically backs up corrupt JSON or non-UTF8 files and returns an empty vector.
-/// A file with some unreadable entries is backed up too, and its valid entries are kept.
-pub fn load_connections_from_path(path: &Path) -> Result<Vec<Connection>> {
+fn load_json_or_default<T: serde::de::DeserializeOwned + Default>(
+    path: &Path,
+    kind: &str,
+) -> Result<T> {
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(e) => {
             if e.kind() == std::io::ErrorKind::NotFound {
-                return Ok(Vec::new());
+                return Ok(T::default());
             }
             protect_unread_file(path);
-            return Err(e)
-                .with_context(|| format!("Failed to read connections file at {:?}", path));
+            return Err(e).with_context(|| format!("Failed to read {kind} file at {:?}", path));
         }
     };
     let content = match String::from_utf8(bytes) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("Non-UTF8 connections file at {:?}: {}", path, e);
+            eprintln!("Non-UTF8 {kind} file at {:?}: {}", path, e);
             backup_corrupt_file(path);
-            return Ok(Vec::new());
+            return Ok(T::default());
         }
     };
     if content.trim().is_empty() {
-        return Ok(Vec::new());
+        return Ok(T::default());
     }
-    let entries = match serde_json::from_str::<Vec<serde_json::Value>>(&content) {
-        Ok(entries) => entries,
+    match serde_json::from_str::<T>(&content) {
+        Ok(data) => Ok(data),
         Err(e) => {
-            eprintln!("Corrupt connections JSON at {:?}: {}", path, e);
+            eprintln!("Corrupt {kind} JSON at {:?}: {}", path, e);
             backup_corrupt_file(path);
-            return Ok(Vec::new());
+            Ok(T::default())
         }
-    };
+    }
+}
+
+/// Loads connections from a specific file path.
+/// Returns an empty vector if the file does not exist.
+/// Automatically backs up corrupt JSON or non-UTF8 files and returns an empty vector.
+/// A file with some unreadable entries is backed up too, and its valid entries are kept.
+pub fn load_connections_from_path(path: &Path) -> Result<Vec<Connection>> {
+    let entries: Vec<serde_json::Value> = load_json_or_default(path, "connections")?;
     // One entry this version cannot read must not discard the others.
     let total = entries.len();
     let mut connections: Vec<Connection> = Vec::with_capacity(total);
@@ -221,35 +227,7 @@ pub fn update_connections<T>(
 /// Returns default AppConfig if the file does not exist.
 /// Automatically backs up corrupt JSON or non-UTF8 files and returns default AppConfig.
 pub fn load_config_from_path(path: &Path) -> Result<AppConfig> {
-    let bytes = match fs::read(path) {
-        Ok(b) => b,
-        Err(e) => {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                return Ok(AppConfig::default());
-            }
-            protect_unread_file(path);
-            return Err(e).with_context(|| format!("Failed to read config file at {:?}", path));
-        }
-    };
-    let content = match String::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("Non-UTF8 config file at {:?}: {}", path, e);
-            backup_corrupt_file(path);
-            return Ok(AppConfig::default());
-        }
-    };
-    if content.trim().is_empty() {
-        return Ok(AppConfig::default());
-    }
-    match serde_json::from_str::<AppConfig>(&content) {
-        Ok(config) => Ok(config),
-        Err(e) => {
-            eprintln!("Corrupt config JSON at {:?}: {}", path, e);
-            backup_corrupt_file(path);
-            Ok(AppConfig::default())
-        }
-    }
+    load_json_or_default(path, "config")
 }
 
 /// Saves app configuration to a specific file path atomically using 4-space indentation.

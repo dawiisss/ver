@@ -27,15 +27,13 @@ pub fn settings_card<'a, Message: Clone + 'a>(
 ) -> Element<'a, Message> {
     let head: Element<'a, Message> = if let Some(sub) = subtitle {
         column![
-            text(title).size(14),
-            text(sub).size(12).style(|t: &Theme| text::Style {
-                color: Some(VerColors::from_theme(t).text_muted),
-            })
+            text(title).size(15).font(theme::SEMIBOLD),
+            text(sub).size(12).style(theme::muted_text)
         ]
         .spacing(2)
         .into()
     } else {
-        text(title).size(14).into()
+        text(title).size(15).font(theme::SEMIBOLD).into()
     };
 
     let mut body = column![].spacing(10);
@@ -61,11 +59,32 @@ pub fn label_with_subtitle<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     let mut col = column![text(label).size(13)].spacing(2);
     if let Some(sub) = subtitle {
-        col = col.push(text(sub).size(11).style(|t: &Theme| text::Style {
-            color: Some(VerColors::from_theme(t).text_muted),
-        }));
+        col = col.push(text(sub).size(12).style(theme::muted_text));
     }
     col.width(Length::FillPortion(2)).into()
+}
+
+fn setting_row<'a, Message: 'a>(
+    label: &'a str,
+    subtitle: Option<&'a str>,
+    control: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    row![label_with_subtitle(label, subtitle), control.into()]
+        .spacing(12)
+        .align_y(Vertical::Center)
+        .into()
+}
+
+pub(super) fn entry<'a, Message: Clone + 'a>(
+    placeholder: &'a str,
+    value: &'a str,
+    on_input: impl Fn(String) -> Message + 'a,
+) -> text_input::TextInput<'a, Message> {
+    text_input(placeholder, value)
+        .on_input(on_input)
+        .padding([8, 10])
+        .size(14)
+        .style(theme::input_style)
 }
 
 pub fn entry_row<'a, Message: Clone + 'a>(
@@ -75,18 +94,11 @@ pub fn entry_row<'a, Message: Clone + 'a>(
     value: &'a str,
     on_input: impl Fn(String) -> Message + 'a,
 ) -> Element<'a, Message> {
-    row![
-        label_with_subtitle(label, subtitle),
-        text_input(placeholder, value)
-            .on_input(on_input)
-            .padding([7, 10])
-            .size(13)
-            .width(Length::FillPortion(3))
-            .style(theme::input_style),
-    ]
-    .spacing(12)
-    .align_y(Vertical::Center)
-    .into()
+    setting_row(
+        label,
+        subtitle,
+        entry(placeholder, value, on_input).width(Length::FillPortion(3)),
+    )
 }
 
 pub fn password_row<'a, Message: Clone + 'static>(
@@ -98,37 +110,42 @@ pub fn password_row<'a, Message: Clone + 'static>(
     on_input: impl Fn(String) -> Message + 'a,
     on_toggle_visible: Message,
 ) -> Element<'a, Message> {
-    let eye_btn = button(muted_icon(
-        if visible {
-            IconKind::EyeOff
-        } else {
-            IconKind::Eye
-        },
-        16.0,
-    ))
-    .on_press(on_toggle_visible)
-    .padding([6, 8])
-    .style(theme::secondary_button);
-
-    row![
-        label_with_subtitle(label, subtitle),
-        row![
-            text_input(placeholder, value)
-                .secure(!visible)
-                .on_input(on_input)
-                .padding([7, 10])
-                .size(13)
-                .width(Length::Fill)
-                .style(theme::input_style),
-            eye_btn
-        ]
-        .spacing(6)
-        .align_y(Vertical::Center)
+    setting_row(
+        label,
+        subtitle,
+        password_input(
+            entry(placeholder, value, on_input),
+            visible,
+            on_toggle_visible,
+            34,
+        )
         .width(Length::FillPortion(3)),
+    )
+}
+
+pub(super) fn password_input<'a, Message: Clone + 'a>(
+    input: text_input::TextInput<'a, Message>,
+    visible: bool,
+    on_toggle: Message,
+    height: u32,
+) -> iced::widget::Row<'a, Message> {
+    let (kind, label) = if visible {
+        (IconKind::EyeOff, "Hide password")
+    } else {
+        (IconKind::Eye, "Show password")
+    };
+    let toggle = button(center(muted_icon(kind, 16.0)).width(34).height(height))
+        .padding(0)
+        .on_press(on_toggle)
+        .style(theme::secondary_button);
+    row![
+        input.secure(!visible).width(Length::Fill),
+        tooltip(toggle, text(label).size(12), tooltip::Position::Top)
+            .padding(6)
+            .style(theme::surface_card_container),
     ]
-    .spacing(12)
+    .spacing(6)
     .align_y(Vertical::Center)
-    .into()
 }
 
 pub fn file_picker_row<'a, Message: Clone + 'a>(
@@ -148,24 +165,17 @@ pub fn file_picker_row<'a, Message: Clone + 'a>(
     .padding([6, 10])
     .style(theme::secondary_button);
 
-    row![
-        label_with_subtitle(label, subtitle),
+    setting_row(
+        label,
+        subtitle,
         row![
-            text_input(placeholder, value)
-                .on_input(on_input)
-                .padding([7, 10])
-                .size(13)
-                .width(Length::Fill)
-                .style(theme::input_style),
+            entry(placeholder, value, on_input).width(Length::Fill),
             browse
         ]
         .spacing(6)
         .align_y(Vertical::Center)
         .width(Length::FillPortion(3)),
-    ]
-    .spacing(12)
-    .align_y(Vertical::Center)
-    .into()
+    )
 }
 
 pub fn switch_row<'a, Message: Clone + 'a>(
@@ -195,17 +205,15 @@ where
     T: ToString + PartialEq + Clone + 'a,
     Message: Clone + 'a,
 {
-    row![
-        label_with_subtitle(label, subtitle),
+    setting_row(
+        label,
+        subtitle,
         pick_list(options, selected, on_selected)
             .padding([6, 10])
             .text_size(13)
             .width(Length::FillPortion(3))
             .style(theme::pick_list_style),
-    ]
-    .spacing(12)
-    .align_y(Vertical::Center)
-    .into()
+    )
 }
 
 pub fn number_row_u16<'a, Message: Clone + 'a>(
@@ -215,19 +223,19 @@ pub fn number_row_u16<'a, Message: Clone + 'a>(
     bounds: RangeInclusive<u16>,
     on_change: impl Fn(u16) -> Message + Clone + 'a,
 ) -> Element<'a, Message> {
-    row![
-        label_with_subtitle(label, subtitle),
+    setting_row(
+        label,
+        subtitle,
         container(
             NumberInput::new(&value, bounds, on_change)
+                .set_size(14)
+                .ignore_scroll(true)
                 .width(Length::Fixed(130.0))
                 .style(theme::number_input_style)
-                .input_style(theme::input_style)
+                .input_style(theme::input_style),
         )
         .width(Length::FillPortion(3)),
-    ]
-    .spacing(12)
-    .align_y(Vertical::Center)
-    .into()
+    )
 }
 
 pub fn number_row_u8<'a, Message: Clone + 'a>(
@@ -237,26 +245,26 @@ pub fn number_row_u8<'a, Message: Clone + 'a>(
     bounds: RangeInclusive<u8>,
     on_change: impl Fn(u8) -> Message + Clone + 'a,
 ) -> Element<'a, Message> {
-    row![
-        label_with_subtitle(label, subtitle),
+    setting_row(
+        label,
+        subtitle,
         container(
             NumberInput::new(&value, bounds, on_change)
+                .set_size(14)
+                .ignore_scroll(true)
                 .width(Length::Fixed(130.0))
                 .style(theme::number_input_style)
-                .input_style(theme::input_style)
+                .input_style(theme::input_style),
         )
         .width(Length::FillPortion(3)),
-    ]
-    .spacing(12)
-    .align_y(Vertical::Center)
-    .into()
+    )
 }
 
 /// Colored reachability dot with hover tooltip showing status & latency.
 pub fn status_dot<'a, Message: 'a>(status: &HostStatus) -> Element<'a, Message> {
     let tip = status.description();
     let status = status.clone();
-    let dot = container(space().width(Length::Fixed(9.0)).height(Length::Fixed(9.0))).style(
+    let dot = container(space().width(Length::Fixed(8.0)).height(Length::Fixed(8.0))).style(
         move |theme: &Theme| {
             let c = VerColors::from_theme(theme);
             let color = match status {
@@ -297,10 +305,14 @@ pub fn failed_badge<'a, Message: Clone + 'a>() -> Element<'a, Message> {
 }
 
 pub fn protocol_pill<'a, Message: Clone + 'a>(label: &'a str) -> Element<'a, Message> {
-    Badge::new(text(label).size(10))
-        .padding(3)
-        .style(theme::protocol_badge_style)
-        .into()
+    Badge::new(
+        text(label.to_ascii_uppercase())
+            .size(11)
+            .font(theme::SEMIBOLD),
+    )
+    .padding(3)
+    .style(theme::protocol_badge_style)
+    .into()
 }
 
 pub fn toolbar_icon_button<'a, Message: Clone + 'static>(
@@ -308,10 +320,20 @@ pub fn toolbar_icon_button<'a, Message: Clone + 'static>(
     tip: &'static str,
     on_press: Message,
 ) -> Element<'a, Message> {
-    let btn = button(icon(kind, 16.0))
+    icon_button_with_tip(kind, 16.0, tip, on_press, theme::ghost_button)
+}
+
+pub(super) fn icon_button_with_tip<'a, Message: Clone + 'a>(
+    kind: IconKind,
+    size: f32,
+    tip: &'static str,
+    on_press: Message,
+    style: fn(&Theme, button::Status) -> button::Style,
+) -> Element<'a, Message> {
+    let btn = button(icon(kind, size))
         .on_press(on_press)
         .padding([7, 9])
-        .style(theme::ghost_button);
+        .style(style);
     tooltip(btn, text(tip).size(12), tooltip::Position::Bottom)
         .gap(4)
         .padding(6)
@@ -356,6 +378,8 @@ pub fn info_banner<'a, Message: Clone + 'static>(
 }
 
 /// Modal card centered over a dimmed backdrop; clicking outside dismisses.
+pub(super) const MODAL_ID: &str = "ver-modal";
+
 pub fn modal_overlay<'a, Message: Clone + 'static>(
     title: &'a str,
     body: Element<'a, Message>,
@@ -363,16 +387,23 @@ pub fn modal_overlay<'a, Message: Clone + 'static>(
     max_width: f32,
     on_close: Message,
 ) -> Element<'a, Message> {
-    let mut card = Card::new(text(title).size(15), body)
+    let heading = row![
+        text(title)
+            .size(16)
+            .font(theme::SEMIBOLD)
+            .width(Length::Fill),
+        toolbar_icon_button(IconKind::Close, "Close (Esc)", on_close.clone()),
+    ]
+    .align_y(Vertical::Center);
+    let mut card = Card::new(heading, body)
         .width(Length::Fixed(max_width))
         .max_width(max_width)
-        .padding_head(Padding::from([12, 16]))
+        .padding_head(Padding::from([7, 16]))
         .padding_body(Padding::from([14, 16]))
-        .on_close(on_close.clone())
         .style(theme::modal_card_style);
 
     if let Some(foot) = footer {
-        card = card.foot(foot).padding_foot(Padding::from([10, 16]));
+        card = card.foot(foot).padding_foot(Padding::new(12.0));
     }
 
     let backdrop = opaque(
@@ -386,6 +417,7 @@ pub fn modal_overlay<'a, Message: Clone + 'static>(
     );
 
     let centered_modal = center(opaque(card))
+        .id(MODAL_ID)
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(24);

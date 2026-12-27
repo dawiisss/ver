@@ -1,6 +1,6 @@
 [package]
 name = "ver"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 license = "MIT"
 
@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 iced = { version = "0.14", features = ["tokio", "svg", "image", "advanced"] }
-iced_aw = { version = "0.14", default-features = false, features = ["card", "badge", "spinner", "number_input", "tabs"] }
+iced_aw = { version = "0.14", default-features = false, features = ["card", "badge", "spinner", "number_input"] }
 dark-light = "2"
 png = "0.17"
 if-addrs = "0.13"
@@ -26,15 +26,23 @@ dirs = "5.0"
 tempfile = "3.10"
 tokio = { version = "1.53.1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 async-channel = "2.5.0"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+semver = "1"
+sha2 = "0.10"
+open = "5"
 
 [target.'cfg(unix)'.dependencies]
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
 oo7 = "0.3"
 ksni = { version = "0.3.6", features = ["blocking"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.15", default-features = false, features = ["tokio"] }
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
+self-replace = "1.5"
 keyring = { version = "3", features = ["windows-native"] }
 tray-icon = "0.21"
 
@@ -42,6 +50,7 @@ tray-icon = "0.21"
 winresource = "0.1"
 
 [dev-dependencies]
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
 
 [profile.dev]
 debug = "line-tables-only"

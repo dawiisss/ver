@@ -79,3 +79,29 @@ fn test_parse_invalid_inputs() {
     assert!(parse_quick_connect("[::1]other", Protocol::Rdp).is_err());
     assert!(parse_quick_connect("[::1", Protocol::Rdp).is_err());
 }
+
+#[test]
+fn uri_shorthand_and_manual_fields_agree_for_every_protocol() {
+    use ver::ui::quick_connect::QuickConnectDialog;
+
+    for &protocol in Protocol::ALL {
+        let scheme = protocol.as_str().to_uppercase();
+        let mut dialog = QuickConnectDialog::new(protocol);
+        dialog.host = "2001:db8::1".into();
+        dialog.username = "alice".into();
+        dialog.port_text.clear();
+        let (manual, password) = dialog.build_connection().unwrap();
+        assert!(password.is_none());
+        assert_eq!(manual.port, protocol.default_port());
+        assert_eq!(manual.name, "alice@2001:db8::1");
+        assert_eq!(manual.group, "Quick Connect");
+
+        for separator in ["://", "  "] {
+            let target = format!("{scheme}{separator}alice@[2001:db8::1]");
+            let mut parsed = parse_quick_connect(&target, Protocol::Ssh).unwrap();
+            assert_ne!(parsed.id, manual.id);
+            parsed.id.clone_from(&manual.id);
+            assert_eq!(parsed, manual);
+        }
+    }
+}

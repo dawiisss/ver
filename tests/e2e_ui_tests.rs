@@ -209,8 +209,39 @@ fn iced_quick_connect_rejects_a_superseded_target() {
     assert_eq!((conn2.protocol, conn2.port), (Protocol::Vnc, 5999));
 }
 
+// Run persistence checks in a child so parallel tests never share modified environment variables.
+#[cfg(target_os = "linux")]
+fn in_temporary_config(test: &str) -> bool {
+    const CHILD: &str = "VER_CONFIG_TEST_CHILD";
+    if let Some(path) = std::env::var_os(CHILD) {
+        assert_eq!(
+            ver::storage::get_config_dir().unwrap(),
+            std::path::Path::new(&path).join("ver")
+        );
+        return true;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test])
+        .env(CHILD, dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && log.contains("1 passed"),
+        "{log}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 #[test]
 fn iced_preferences_update_and_shutdown() {
+    #[cfg(target_os = "linux")]
+    if !in_temporary_config("iced_preferences_update_and_shutdown") {
+        return;
+    }
     let mut app = MainWindow::new(vec![], AppConfig::default());
     assert_eq!(app.config.theme, "default");
 
@@ -223,6 +254,15 @@ fn iced_preferences_update_and_shutdown() {
         PreferencesMessage::DefaultProtocolChanged(Protocol::Ssh),
     ));
     assert_eq!(app.config.default_protocol, Protocol::Ssh);
+
+    #[cfg(target_os = "linux")]
+    {
+        assert!(!app.config.check_updates_on_startup);
+        let _ = app.update(Message::Updates(ver::ui::updates::Action::CheckOnStartup(
+            true,
+        )));
+        assert!(ver::load_config().unwrap().check_updates_on_startup);
+    }
 
     app.shutdown_all_sessions();
     assert!(app.pending_tunnels.is_empty());
@@ -312,4 +352,190 @@ fn iced_rdp_without_password_opens_credentials_prompt() {
         }
         other => panic!("Expected Credentials modal, got {:?}", other),
     }
+}
+
+#[test]
+fn retry_uses_unsaved_editor_changes_and_clears_the_failure() {
+    use ver::ui::session::{FailedSession, SessionViewMessage};
+    use ver::ui::window::ActiveModal;
+
+    let mut saved = Connection::new_with_protocol(Protocol::Rdp);
+    saved.host = "saved.example.test".into();
+    let id = saved.id.clone();
+    let mut app = MainWindow::new(vec![saved.clone()], AppConfig::default());
+    let mut editor = ConnectionEditor::new(saved, String::new());
+    editor.update_host("edited.example.test");
+    app.editor = Some(editor);
+    app.failed_sessions.insert(
+        id.clone(),
+        FailedSession::new(id.clone(), "RDP".into(), "Failed".into(), String::new()),
+    );
+
+    let _ = app.update(Message::SessionView(SessionViewMessage::Retry(id.clone())));
+
+    assert!(!app.failed_sessions.contains_key(&id));
+    let Some(ActiveModal::Credentials(prompt)) = &app.modal else {
+        panic!("Expected an RDP credentials prompt");
+    };
+    assert_eq!(prompt.connection.host, "edited.example.test");
+    assert_eq!(app.connections[0].host, "saved.example.test");
+}
+
+mod navigation {
+    use super::*;
+    use ver::ui::editor::EditorMessage;
+    use ver::ui::sidebar::SidebarMessage;
+    use ver::ui::window::{ActiveModal, Departure, RightPane, ShortcutAction};
+
+    fn window() -> MainWindow {
+        let connections = ["alpha", "beta"]
+            .into_iter()
+            .map(|name| Connection {
+                id: name.into(),
+                name: name.into(),
+                host: format!("{name}.example.test"),
+                ..Connection::new_with_protocol(Protocol::Rdp)
+            })
+            .collect();
+        MainWindow::new(connections, AppConfig::default())
+    }
+
+    fn select(app: &mut MainWindow, id: &str) {
+        let _ = app.update(Message::Sidebar(SidebarMessage::Select(id.into())));
+    }
+
+    #[test]
+    fn switching_or_quitting_requires_discarding_unsaved_edits() {
+        let mut app = window();
+        select(&mut app, "alpha");
+        let _ = app.update(Message::Editor(EditorMessage::NameChanged("Edited".into())));
+        select(&mut app, "alpha");
+        assert!(app.modal.is_none());
+        select(&mut app, "beta");
+        assert!(matches!(
+            app.modal,
+            Some(ActiveModal::Unsaved(Departure::Select(_)))
+        ));
+        let _ = app.update(Message::Shortcut(ShortcutAction::Escape));
+        assert_eq!(app.editor.as_ref().unwrap().connection.name, "Edited");
+        let _ = app.update(Message::Quit);
+        assert!(matches!(
+            app.modal,
+            Some(ActiveModal::Unsaved(Departure::Quit))
+        ));
+        let _ = app.update(Message::CloseModal);
+        select(&mut app, "beta");
+        let _ = app.update(Message::DiscardChanges);
+        assert_eq!(app.selected_id.as_deref(), Some("beta"));
+        assert_eq!(app.connections[0].name, "alpha");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn draft_is_only_persisted_on_save() {
+        if !in_temporary_config("navigation::draft_is_only_persisted_on_save") {
+            return;
+        }
+        let mut app = MainWindow::new(
+            vec![],
+            AppConfig {
+                default_protocol: Protocol::Ssh,
+                ..Default::default()
+            },
+        );
+        let _ = app.update(Message::Shortcut(ShortcutAction::NewConnection));
+        let _ = app.update(Message::Editor(EditorMessage::NameChanged("Büro".into())));
+        let _ = app.update(Message::Editor(EditorMessage::HostChanged(
+            "127.0.0.1".into(),
+        )));
+        assert!(!ver::storage::get_connections_file_path().unwrap().exists());
+        let _ = app.update(Message::Shortcut(ShortcutAction::SaveEditor));
+        let saved = ver::load_connections().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].name, "Büro");
+        assert_eq!(app.selected_id.as_ref(), Some(&saved[0].id));
+        assert!(!app.editor.as_ref().unwrap().is_dirty);
+    }
+
+    #[test]
+    fn cancelling_a_draft_returns_to_the_saved_profile() {
+        let mut app = window();
+        select(&mut app, "beta");
+        let _ = app.update(Message::Shortcut(ShortcutAction::NewConnection));
+        assert!(app.selected_id.is_none());
+        assert!(app.editor.as_ref().unwrap().connection.name.is_empty());
+        let _ = app.update(Message::Shortcut(ShortcutAction::SaveEditor));
+        assert!(app.editor.as_ref().unwrap().validation_error.is_some());
+        let _ = app.update(Message::Editor(EditorMessage::NameChanged("Draft".into())));
+        let _ = app.update(Message::Editor(EditorMessage::CancelDraft));
+        assert!(matches!(
+            app.modal,
+            Some(ActiveModal::Unsaved(Departure::CancelDraft))
+        ));
+        let _ = app.update(Message::DiscardChanges);
+        assert_eq!(app.selected_id.as_deref(), Some("beta"));
+        assert_eq!(app.right_pane, RightPane::Editor);
+        assert_eq!(app.connections.len(), 2);
+    }
+
+    #[test]
+    fn enter_selects_filtered_result_and_escape_closes_dialog_before_clearing_search() {
+        let mut app = window();
+        app.set_search_filter("bet");
+        let _ = app.update(Message::Sidebar(SidebarMessage::SelectFirst));
+        assert_eq!(app.selected_id.as_deref(), Some("beta"));
+        let _ = app.update(Message::Shortcut(ShortcutAction::QuickConnect));
+        let _ = app.update(Message::Shortcut(ShortcutAction::NewConnection));
+        assert!(matches!(app.modal, Some(ActiveModal::QuickConnect(_))));
+        assert_eq!(app.selected_id.as_deref(), Some("beta"));
+        let _ = app.update(Message::Shortcut(ShortcutAction::Escape));
+        assert!(app.modal.is_none());
+        assert_eq!(app.search_query, "bet");
+        let _ = app.update(Message::Shortcut(ShortcutAction::Escape));
+        assert!(app.search_query.is_empty());
+    }
+
+    #[test]
+    fn late_keyring_result_preserves_typed_password() {
+        let mut app = window();
+        select(&mut app, "alpha");
+        assert!(!app.editor.as_ref().unwrap().password_loaded);
+        let _ = app.update(Message::Editor(EditorMessage::PasswordChanged(
+            "typed".into(),
+        )));
+        let _ = app.update(Message::PasswordLoaded {
+            conn_id: "alpha".into(),
+            generation: 1,
+            result: Ok(Some("old".into())),
+        });
+        let editor = app.editor.as_ref().unwrap();
+        assert_eq!(editor.password, "typed");
+        assert!(editor.is_dirty);
+    }
+}
+
+#[test]
+fn update_checks_are_opt_in_and_can_retry_without_replacing_an_open_draft() {
+    use ver::ui::updates::{Action, State};
+    use ver::ui::window::{ActiveModal, ShortcutAction};
+    let config: AppConfig = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+    assert!(!config.check_updates_on_startup);
+    let mut app = MainWindow::new(vec![], config);
+    let _ = app.update(Message::Shortcut(ShortcutAction::NewConnection));
+    app.editor.as_mut().unwrap().update_name("Draft");
+    let _ = app.update(Message::Preferences(PreferencesMessage::Updates));
+    assert!(matches!(app.modal, Some(ActiveModal::About)));
+    assert!(matches!(app.updates, State::Idle));
+    let _ = app.update(Message::Updates(Action::Check));
+    assert!(matches!(app.updates, State::Checking));
+    let _ = app.update(Message::CloseModal);
+    let _ = app.update(Message::Updates(Action::Checked(Err("Offline".into()))));
+    assert!(matches!(app.updates, State::Failed(_)));
+    let _ = app.update(Message::Updates(Action::Check));
+    let _ = app.update(Message::Updates(Action::Checked(Ok(None))));
+    assert!(matches!(app.updates, State::Current));
+    let _ = app.update(Message::Updates(Action::Install));
+    assert!(matches!(app.updates, State::Current));
+    assert!(app.modal.is_none());
+    assert_eq!(app.editor.as_ref().unwrap().connection.name, "Draft");
 }

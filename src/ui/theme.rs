@@ -1,8 +1,8 @@
 use iced::border::Radius;
 use iced::theme::Palette;
-use iced::widget::{button, container, pick_list, text_input};
-use iced::{Background, Border, Color, Shadow, Theme, Vector};
-use iced_aw::style::{badge, card, number_input, tab_bar};
+use iced::widget::{button, container, pick_list, text, text_input};
+use iced::{font, Background, Border, Color, Font, Shadow, Theme, Vector};
+use iced_aw::style::{badge, card, number_input};
 
 /// Semantic colors derived from the active VER theme.
 #[derive(Debug, Clone, Copy)]
@@ -36,38 +36,59 @@ impl VerColors {
     pub fn dark() -> Self {
         Self {
             is_dark: true,
-            bg: Color::from_rgb8(0x1E, 0x1E, 0x22),
-            sidebar_bg: Color::from_rgb8(0x24, 0x24, 0x29),
-            surface: Color::from_rgb8(0x2B, 0x2B, 0x32),
-            surface_elevated: Color::from_rgb8(0x34, 0x34, 0x3D),
-            border: Color::from_rgb8(0x42, 0x42, 0x4D),
-            border_subtle: Color::from_rgb8(0x33, 0x33, 0x3B),
-            text: Color::from_rgb8(0xF2, 0xF3, 0xF5),
-            text_muted: Color::from_rgb8(0x9E, 0xA2, 0xAE),
-            accent: Color::from_rgb8(0x35, 0x84, 0xE4),
-            accent_soft: Color::from_rgba8(0x35, 0x84, 0xE4, 0.22),
-            success: Color::from_rgb8(0x33, 0xD1, 0x7A),
-            warning: Color::from_rgb8(0xF6, 0xD3, 0x2D),
-            danger: Color::from_rgb8(0xE0, 0x1B, 0x24),
+            bg: iced::color!(0x141720),
+            sidebar_bg: iced::color!(0x191d28),
+            surface: iced::color!(0x202531),
+            surface_elevated: iced::color!(0x282e3e),
+            border: iced::color!(0x394154),
+            border_subtle: iced::color!(0x303749),
+            text: iced::color!(0xf2f5ff),
+            text_muted: iced::color!(0xaab5cb),
+            accent: iced::color!(0x4765d9),
+            accent_soft: iced::color!(0x283759),
+            success: iced::color!(0x59dab0),
+            warning: iced::color!(0xf9c676),
+            danger: iced::color!(0xff7882),
         }
     }
 
     pub fn light() -> Self {
         Self {
             is_dark: false,
-            bg: Color::from_rgb8(0xF6, 0xF7, 0xF9),
-            sidebar_bg: Color::from_rgb8(0xEE, 0xF0, 0xF4),
-            surface: Color::from_rgb8(0xFF, 0xFF, 0xFF),
-            surface_elevated: Color::from_rgb8(0xF1, 0xF3, 0xF6),
-            border: Color::from_rgb8(0xD5, 0xD9, 0xE2),
-            border_subtle: Color::from_rgb8(0xE3, 0xE6, 0xEE),
-            text: Color::from_rgb8(0x1E, 0x22, 0x29),
-            text_muted: Color::from_rgb8(0x5E, 0x65, 0x73),
-            accent: Color::from_rgb8(0x1C, 0x71, 0xD8),
-            accent_soft: Color::from_rgba8(0x1C, 0x71, 0xD8, 0.14),
-            success: Color::from_rgb8(0x26, 0xA2, 0x69),
-            warning: Color::from_rgb8(0xE5, 0xA5, 0x0A),
-            danger: Color::from_rgb8(0xC0, 0x1C, 0x28),
+            bg: iced::color!(0xf5f7fc),
+            sidebar_bg: iced::color!(0xeff2f9),
+            surface: iced::color!(0xffffff),
+            surface_elevated: iced::color!(0xf5f7fc),
+            border: iced::color!(0xcdd4e2),
+            border_subtle: iced::color!(0xe4e8f1),
+            text: iced::color!(0x182238),
+            text_muted: iced::color!(0x53627b),
+            accent: iced::color!(0x3657cc),
+            accent_soft: iced::color!(0xe1e9ff),
+            success: iced::color!(0x107859),
+            warning: iced::color!(0x965d00),
+            danger: iced::color!(0xb62a43),
+        }
+    }
+}
+
+pub const SEMIBOLD: Font = Font {
+    weight: font::Weight::Semibold,
+    ..Font::DEFAULT
+};
+
+pub fn accent_text(theme: &Theme) -> text::Style {
+    text::Style {
+        color: Some(VerColors::from_theme(theme).highlight()),
+    }
+}
+
+impl VerColors {
+    pub fn highlight(self) -> Color {
+        if self.is_dark {
+            iced::color!(0xa6bdff)
+        } else {
+            self.accent
         }
     }
 }
@@ -105,11 +126,6 @@ pub fn sidebar_container(theme: &Theme) -> container::Style {
     let c = VerColors::from_theme(theme);
     container::Style {
         background: Some(Background::Color(c.sidebar_bg)),
-        border: Border {
-            color: c.border_subtle,
-            width: 0.0,
-            radius: Radius::new(0.0),
-        },
         ..Default::default()
     }
 }
@@ -118,11 +134,6 @@ pub fn toolbar_container(theme: &Theme) -> container::Style {
     let c = VerColors::from_theme(theme);
     container::Style {
         background: Some(Background::Color(c.surface)),
-        border: Border {
-            color: c.border_subtle,
-            width: 0.0,
-            radius: Radius::new(0.0),
-        },
         ..Default::default()
     }
 }
@@ -135,11 +146,6 @@ pub fn surface_card_container(theme: &Theme) -> container::Style {
             color: c.border,
             width: 1.0,
             radius: Radius::new(10.0),
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, if c.is_dark { 0.25 } else { 0.06 }),
-            offset: Vector::new(0.0, 2.0),
-            blur_radius: 6.0,
         },
         ..Default::default()
     }
@@ -163,6 +169,12 @@ pub fn terminal_box_container(theme: &Theme) -> container::Style {
     }
 }
 
+pub(super) fn muted_text(theme: &Theme) -> text::Style {
+    text::Style {
+        color: Some(VerColors::from_theme(theme).text_muted),
+    }
+}
+
 pub fn settings_card_style(theme: &Theme, _status: iced_aw::style::Status) -> card::Style {
     let c = VerColors::from_theme(theme);
     card::Style {
@@ -180,53 +192,33 @@ pub fn settings_card_style(theme: &Theme, _status: iced_aw::style::Status) -> ca
     }
 }
 
-pub fn modal_card_style(theme: &Theme, _status: iced_aw::style::Status) -> card::Style {
-    let c = VerColors::from_theme(theme);
+pub fn modal_card_style(theme: &Theme, status: iced_aw::style::Status) -> card::Style {
+    let base = settings_card_style(theme, status);
     card::Style {
-        background: Background::Color(c.surface),
         border_radius: 12.0,
+        foot_text_color: base.body_text_color,
+        ..base
+    }
+}
+
+fn status_badge(color: Color, alpha: f32) -> badge::Style {
+    badge::Style {
+        background: Background::Color(Color { a: alpha, ..color }),
+        border_radius: Some(999.0),
         border_width: 1.0,
-        border_color: c.border,
-        head_background: Background::Color(c.surface_elevated),
-        head_text_color: c.text,
-        body_background: Background::Color(c.surface),
-        body_text_color: c.text,
-        foot_background: Background::Color(c.surface_elevated),
-        foot_text_color: c.text,
-        close_color: c.text_muted,
+        border_color: Some(color),
+        text_color: color,
     }
 }
 
 pub fn active_badge_style(theme: &Theme, _status: iced_aw::style::Status) -> badge::Style {
     let c = VerColors::from_theme(theme);
-    badge::Style {
-        background: Background::Color(Color::from_rgba(
-            c.success.r,
-            c.success.g,
-            c.success.b,
-            if c.is_dark { 0.22 } else { 0.16 },
-        )),
-        border_radius: Some(999.0),
-        border_width: 1.0,
-        border_color: Some(c.success),
-        text_color: c.success,
-    }
+    status_badge(c.success, if c.is_dark { 0.22 } else { 0.16 })
 }
 
 pub fn failed_badge_style(theme: &Theme, _status: iced_aw::style::Status) -> badge::Style {
     let c = VerColors::from_theme(theme);
-    badge::Style {
-        background: Background::Color(Color::from_rgba(
-            c.danger.r,
-            c.danger.g,
-            c.danger.b,
-            if c.is_dark { 0.24 } else { 0.14 },
-        )),
-        border_radius: Some(999.0),
-        border_width: 1.0,
-        border_color: Some(c.danger),
-        text_color: c.danger,
-    }
+    status_badge(c.danger, if c.is_dark { 0.24 } else { 0.14 })
 }
 
 pub fn window_frame_container(theme: &Theme) -> container::Style {
@@ -265,7 +257,7 @@ pub fn protocol_badge_style(theme: &Theme, _status: iced_aw::style::Status) -> b
         border_radius: Some(6.0),
         border_width: 0.0,
         border_color: None,
-        text_color: c.accent,
+        text_color: c.highlight(),
     }
 }
 
@@ -340,6 +332,18 @@ pub fn secondary_button(theme: &Theme, status: button::Status) -> button::Style 
     }
 }
 
+fn filled_button(bg: Color) -> button::Style {
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: Color::WHITE,
+        border: Border {
+            radius: Radius::new(7.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 pub fn primary_button(theme: &Theme, status: button::Status) -> button::Style {
     let c = VerColors::from_theme(theme);
     let bg = match status {
@@ -358,19 +362,14 @@ pub fn primary_button(theme: &Theme, status: button::Status) -> button::Style {
         },
         _ => c.accent,
     };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: Color::WHITE,
-        border: Border {
-            radius: Radius::new(7.0),
-            ..Default::default()
-        },
-        ..Default::default()
-    }
+    filled_button(bg)
 }
 
 pub fn danger_button(theme: &Theme, status: button::Status) -> button::Style {
-    let c = VerColors::from_theme(theme);
+    let mut c = VerColors::from_theme(theme);
+    if c.is_dark {
+        c.danger = iced::color!(0xbc3248);
+    }
     let bg = match status {
         button::Status::Disabled => Color::from_rgba(c.danger.r, c.danger.g, c.danger.b, 0.45),
         button::Status::Hovered => Color {
@@ -381,15 +380,7 @@ pub fn danger_button(theme: &Theme, status: button::Status) -> button::Style {
         },
         _ => c.danger,
     };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: Color::WHITE,
-        border: Border {
-            radius: Radius::new(7.0),
-            ..Default::default()
-        },
-        ..Default::default()
-    }
+    filled_button(bg)
 }
 
 pub fn backdrop_container(_theme: &Theme) -> container::Style {
@@ -404,7 +395,7 @@ pub fn toast_container(is_error: bool) -> impl Fn(&Theme) -> container::Style {
         let c = VerColors::from_theme(theme);
         container::Style {
             background: Some(Background::Color(if is_error {
-                c.danger
+                iced::color!(0xaf2640)
             } else if c.is_dark {
                 Color::from_rgb8(0x39, 0x3A, 0x44)
             } else {
@@ -451,13 +442,13 @@ pub fn banner_container(is_error: bool) -> impl Fn(&Theme) -> container::Style {
 pub fn input_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
     let c = VerColors::from_theme(theme);
     let border_color = match status {
-        text_input::Status::Focused { .. } => c.accent,
+        text_input::Status::Focused { .. } => c.highlight(),
         text_input::Status::Hovered => c.text_muted,
         _ => c.border,
     };
     text_input::Style {
         background: Background::Color(if c.is_dark {
-            Color::from_rgb8(0x20, 0x21, 0x26)
+            c.sidebar_bg
         } else {
             Color::WHITE
         }),
@@ -473,7 +464,11 @@ pub fn input_style(theme: &Theme, status: text_input::Status) -> text_input::Sty
         icon: c.text_muted,
         placeholder: c.text_muted,
         value: c.text,
-        selection: c.accent_soft,
+        selection: if c.is_dark {
+            iced::color!(0x3e5585)
+        } else {
+            iced::color!(0xbed1ff)
+        },
     }
 }
 
@@ -489,7 +484,7 @@ pub fn pick_list_style(theme: &Theme, status: pick_list::Status) -> pick_list::S
         placeholder_color: c.text_muted,
         handle_color: c.text_muted,
         background: Background::Color(if c.is_dark {
-            Color::from_rgb8(0x20, 0x21, 0x26)
+            c.sidebar_bg
         } else {
             Color::WHITE
         }),
@@ -513,27 +508,17 @@ pub fn number_input_style(theme: &Theme, status: iced_aw::style::Status) -> numb
     }
 }
 
-pub fn tab_bar_style(theme: &Theme, status: iced_aw::style::Status) -> tab_bar::Style {
-    let c = VerColors::from_theme(theme);
-    let (label_bg, label_border, text_color) = match status {
-        iced_aw::style::Status::Active | iced_aw::style::Status::Selected => {
-            (c.accent_soft, c.accent, c.text)
+pub fn tab_button(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let c = VerColors::from_theme(theme);
+        let mut style = ghost_button(theme, status);
+        if selected {
+            style.background = Some(Background::Color(c.accent_soft));
+            style.text_color = c.highlight();
+        } else if status == button::Status::Active {
+            style.text_color = c.text_muted;
         }
-        iced_aw::style::Status::Hovered => (c.surface_elevated, c.border, c.text),
-        _ => (Color::TRANSPARENT, Color::TRANSPARENT, c.text_muted),
-    };
-    tab_bar::Style {
-        background: Some(Background::Color(c.surface)),
-        border_color: Some(c.border),
-        border_width: 1.0,
-        tab_border_radius: Radius::new(7.0),
-        tab_label_background: Background::Color(label_bg),
-        tab_label_border_color: label_border,
-        tab_label_border_width: 1.0,
-        icon_color: text_color,
-        icon_background: None,
-        icon_border_radius: Radius::new(4.0),
-        text_color,
+        style
     }
 }
 

@@ -1,11 +1,11 @@
 use iced::alignment::Vertical;
 use iced::widget::{button, column, pick_list, row, space, text, text_input};
-use iced::{Element, Length, Theme};
+use iced::{Element, Length};
 
-use crate::models::{AdvancedSettings, Connection, Protocol};
-use crate::ui::components::{info_banner, modal_overlay, protocol_pill};
-use crate::ui::icons::{colored_icon, icon, muted_icon, IconKind};
-use crate::ui::theme::{self, VerColors};
+use crate::models::{format_host_port, Connection, Protocol};
+use crate::ui::components::{info_banner, modal_overlay, password_input, protocol_pill};
+use crate::ui::icons::{colored_icon, icon, IconKind};
+use crate::ui::theme;
 
 pub fn target_input_id() -> iced::widget::Id {
     iced::widget::Id::new("ver_quick_connect_target")
@@ -18,43 +18,36 @@ pub fn parse_quick_connect(input: &str, default_proto: Protocol) -> Result<Conne
         return Err("Connection target cannot be empty".to_string());
     }
 
-    let mut protocol = default_proto;
-    let mut target_str = trimmed;
+    let parse_protocol = |name: &str| {
+        Protocol::ALL
+            .iter()
+            .copied()
+            .find(|p| p.as_str().eq_ignore_ascii_case(name))
+    };
+    let (protocol, target_str) = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let protocol = parse_protocol(scheme)
+            .ok_or_else(|| format!("Unsupported protocol scheme: {}", scheme.to_lowercase()))?;
+        (protocol, rest)
+    } else if let Some((protocol, rest)) = trimmed
+        .split_once(char::is_whitespace)
+        .and_then(|(word, rest)| parse_protocol(word).map(|p| (p, rest.trim())))
+    {
+        (protocol, rest)
+    } else {
+        (default_proto, trimmed)
+    };
 
-    if let Some((scheme, rest)) = trimmed.split_once("://") {
-        protocol = match scheme.to_lowercase().as_str() {
-            "ssh" => Protocol::Ssh,
-            "rdp" => Protocol::Rdp,
-            "xrdp" => Protocol::Xrdp,
-            "vnc" => Protocol::Vnc,
-            "spice" => Protocol::Spice,
-            other => return Err(format!("Unsupported protocol scheme: {}", other)),
-        };
-        target_str = rest;
-    } else if let Some((first_word, _)) = trimmed.split_once(char::is_whitespace) {
-        if let Some(p) = match first_word.to_lowercase().as_str() {
-            "ssh" => Some(Protocol::Ssh),
-            "rdp" => Some(Protocol::Rdp),
-            "xrdp" => Some(Protocol::Xrdp),
-            "vnc" => Some(Protocol::Vnc),
-            "spice" => Some(Protocol::Spice),
-            _ => None,
-        } {
-            protocol = p;
-            target_str = trimmed[first_word.len()..].trim();
-        }
-    }
-
-    let mut username = String::new();
-    let mut host_part = target_str;
-
-    if let Some((u, h)) = target_str.split_once('@') {
-        username = u.to_string();
-        host_part = h;
-    }
-
+    let (username, host_part) = target_str.split_once('@').unwrap_or(("", target_str));
     let (host, port) = parse_host_and_port(host_part, protocol.default_port())?;
+    quick_connection(protocol, host, port, username)
+}
 
+fn quick_connection(
+    protocol: Protocol,
+    host: String,
+    port: u16,
+    username: &str,
+) -> Result<Connection, String> {
     if host.is_empty() {
         return Err("Host cannot be empty".to_string());
     }
@@ -66,19 +59,22 @@ pub fn parse_quick_connect(input: &str, default_proto: Protocol) -> Result<Conne
     };
 
     let connection = Connection {
-        id: uuid::Uuid::new_v4().to_string(),
         name,
         protocol,
         host,
         port,
-        username,
-        mac_address: String::new(),
+        username: username.to_string(),
         group: "Quick Connect".to_string(),
-        pinned: false,
-        advanced_settings: AdvancedSettings::default(),
+        ..Connection::default()
     };
     connection.validate()?;
     Ok(connection)
+}
+
+fn parse_port(value: &str) -> Result<u16, String> {
+    value
+        .parse()
+        .map_err(|_| format!("Invalid port number: {}", value))
 }
 
 fn parse_host_and_port(input: &str, default_port: u16) -> Result<(String, u16), String> {
@@ -97,19 +93,14 @@ fn parse_host_and_port(input: &str, default_port: u16) -> Result<(String, u16), 
             let value = suffix
                 .strip_prefix(':')
                 .ok_or("Expected ':port' after ']'")?;
-            value
-                .parse::<u16>()
-                .map_err(|_| format!("Invalid port number: {}", value))?
+            parse_port(value)?
         };
         return Ok((host.to_string(), port));
     }
 
     if let Some((h, p)) = trimmed.rsplit_once(':') {
         if !h.contains(':') {
-            let port = p
-                .parse::<u16>()
-                .map_err(|_| format!("Invalid port number: {}", p))?;
-            return Ok((h.to_string(), port));
+            return Ok((h.to_string(), parse_port(p)?));
         }
     }
 
@@ -224,7 +215,7 @@ impl QuickConnectDialog {
         }
     }
 
-    pub fn build_connection(&self) -> Result<(Connection, Option<String>), String> {
+    fn connection_from_fields(&self) -> Result<Connection, String> {
         if let Some(err) = &self.error {
             return Err(err.clone());
         }
@@ -232,33 +223,15 @@ impl QuickConnectDialog {
         if host.is_empty() {
             return Err("Host cannot be empty".to_string());
         }
-        let port = if self.port_text.trim().is_empty() {
-            self.protocol.default_port()
-        } else {
-            self.port_text
-                .trim()
-                .parse::<u16>()
-                .map_err(|_| format!("Invalid port number: {}", self.port_text.trim()))?
+        let port = match self.port_text.trim() {
+            "" => self.protocol.default_port(),
+            value => parse_port(value)?,
         };
-        let username = self.username.trim().to_string();
-        let name = if !username.is_empty() {
-            format!("{}@{}", username, host)
-        } else {
-            host.to_string()
-        };
-        let conn = Connection {
-            id: uuid::Uuid::new_v4().to_string(),
-            name,
-            protocol: self.protocol,
-            host: host.to_string(),
-            port,
-            username,
-            mac_address: String::new(),
-            group: "Quick Connect".to_string(),
-            pinned: false,
-            advanced_settings: AdvancedSettings::default(),
-        };
-        conn.validate()?;
+        quick_connection(self.protocol, host.to_string(), port, self.username.trim())
+    }
+
+    pub fn build_connection(&self) -> Result<(Connection, Option<String>), String> {
+        let conn = self.connection_from_fields()?;
         let pass = if self.password.is_empty() {
             None
         } else {
@@ -268,33 +241,31 @@ impl QuickConnectDialog {
     }
 
     pub fn can_submit(&self) -> bool {
-        self.build_connection().is_ok()
+        self.connection_from_fields().is_ok()
     }
 
     pub fn view<'a>(&'a self, recent: Vec<&'a Connection>) -> Element<'a, QuickConnectMessage> {
-        let can_submit = self.can_submit();
+        let validation = self.connection_from_fields();
+        let can_submit = validation.is_ok();
 
         let mut body = column![
-            text("Enter a URI (e.g. ssh://admin@10.0.0.5:2222, rdp://host) or fill fields below.")
+            text("Paste an address or enter the connection details below.")
                 .size(12)
-                .style(|t: &Theme| text::Style {
-                    color: Some(VerColors::from_theme(t).text_muted),
-                }),
-            text_input(
-                "Target Address (e.g. ssh://user@host:22)",
-                &self.target_address
-            )
-            .id(target_input_id())
-            .on_input(QuickConnectMessage::TargetChanged)
-            .on_submit_maybe(can_submit.then_some(QuickConnectMessage::Connect))
-            .padding([9, 12])
-            .size(14)
-            .style(theme::input_style),
+                .style(theme::muted_text),
+            text_input("ssh://user@host:22  or  rdp://host", &self.target_address)
+                .id(target_input_id())
+                .on_input(QuickConnectMessage::TargetChanged)
+                .on_submit_maybe(can_submit.then_some(QuickConnectMessage::Connect))
+                .padding([9, 12])
+                .size(14)
+                .style(theme::input_style),
         ]
         .spacing(10);
 
-        if let Some(err) = &self.error {
-            body = body.push(info_banner(err, true, None));
+        if let Err(err) = validation {
+            if self.error.is_some() || !self.host.trim().is_empty() {
+                body = body.push(info_banner(&err, true, None));
+            }
         }
 
         body = body.push(
@@ -326,7 +297,7 @@ impl QuickConnectDialog {
                 .width(Length::FillPortion(4)),
                 column![
                     text("Port").size(12),
-                    text_input("3389", &self.port_text)
+                    text_input(&self.protocol.default_port().to_string(), &self.port_text)
                         .on_input(QuickConnectMessage::PortChanged)
                         .on_submit_maybe(can_submit.then_some(QuickConnectMessage::Connect))
                         .padding([7, 10])
@@ -345,6 +316,7 @@ impl QuickConnectDialog {
                     text("Username").size(12),
                     text_input("Optional", &self.username)
                         .on_input(QuickConnectMessage::UsernameChanged)
+                        .on_submit_maybe(can_submit.then_some(QuickConnectMessage::Connect))
                         .padding([7, 10])
                         .size(13)
                         .style(theme::input_style),
@@ -353,29 +325,18 @@ impl QuickConnectDialog {
                 .width(Length::Fill),
                 column![
                     text("Password").size(12),
-                    row![
+                    password_input(
                         text_input("Optional", &self.password)
-                            .secure(!self.show_password)
                             .on_input(QuickConnectMessage::PasswordChanged)
                             .on_submit_maybe(can_submit.then_some(QuickConnectMessage::Connect))
                             .padding([7, 10])
                             .size(13)
                             .width(Length::Fill)
                             .style(theme::input_style),
-                        button(muted_icon(
-                            if self.show_password {
-                                IconKind::EyeOff
-                            } else {
-                                IconKind::Eye
-                            },
-                            15.0,
-                        ))
-                        .on_press(QuickConnectMessage::TogglePassword)
-                        .padding([6, 8])
-                        .style(theme::secondary_button),
-                    ]
-                    .spacing(6)
-                    .align_y(Vertical::Center),
+                        self.show_password,
+                        QuickConnectMessage::TogglePassword,
+                        30
+                    ),
                 ]
                 .spacing(4)
                 .width(Length::Fill),
@@ -384,28 +345,22 @@ impl QuickConnectDialog {
         );
 
         if self.target_address.is_empty() && self.host.is_empty() && !recent.is_empty() {
-            let mut rec_list = column![text("Recent Connections").size(12).style(|t: &Theme| {
-                text::Style {
-                    color: Some(VerColors::from_theme(t).text_muted),
-                }
-            })]
-            .spacing(5);
+            let mut rec_list =
+                column![text("Recent connections").size(13).font(theme::SEMIBOLD)].spacing(5);
             for conn in recent.iter().take(5) {
                 let label = if conn.name.trim().is_empty() {
-                    conn.host.clone()
+                    conn.host.as_str()
                 } else {
-                    conn.name.clone()
+                    conn.name.as_str()
                 };
                 rec_list = rec_list.push(
                     button(
                         row![
                             icon(IconKind::for_protocol(conn.protocol), 14.0),
                             text(label).size(12).width(Length::Fill),
-                            text(format!("{}:{}", conn.host, conn.resolve_port()))
+                            text(format_host_port(&conn.host, conn.resolve_port()))
                                 .size(11)
-                                .style(|t: &Theme| text::Style {
-                                    color: Some(VerColors::from_theme(t).text_muted),
-                                }),
+                                .style(theme::muted_text),
                             protocol_pill(conn.protocol.as_str()),
                         ]
                         .spacing(8)
@@ -417,7 +372,10 @@ impl QuickConnectDialog {
                     .style(theme::secondary_button),
                 );
             }
-            body = body.push(rec_list);
+            body = body.push(
+                iced::widget::container(iced::widget::scrollable(rec_list.padding([0, 10])))
+                    .max_height(144),
+            );
         }
 
         let mut save_btn = button(text("Save & Connect").size(13))
