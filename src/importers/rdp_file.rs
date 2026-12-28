@@ -144,6 +144,7 @@ pub fn import_rdp_content(
         group: "RDP Files".to_string(),
         pinned: false,
         advanced_settings,
+        ..Default::default()
     })
 }
 

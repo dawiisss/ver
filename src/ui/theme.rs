@@ -1,6 +1,6 @@
 use iced::border::Radius;
 use iced::theme::Palette;
-use iced::widget::{button, container, pick_list, text, text_input};
+use iced::widget::{button, container, pick_list, text, text_editor, text_input};
 use iced::{font, Background, Border, Color, Font, Shadow, Theme, Vector};
 use iced_aw::style::{badge, card, number_input};
 
@@ -538,5 +538,104 @@ pub fn dirty_save_button(theme: &Theme, status: button::Status) -> button::Style
             radius: Radius::new(7.0),
         },
         ..Default::default()
+    }
+}
+
+pub fn filter_chip_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let c = VerColors::from_theme(theme);
+        if active {
+            button::Style {
+                background: Some(Background::Color(c.accent_soft)),
+                text_color: c.highlight(),
+                border: Border {
+                    color: c.accent,
+                    width: 1.0,
+                    radius: Radius::new(999.0),
+                },
+                ..Default::default()
+            }
+        } else {
+            let bg = match status {
+                button::Status::Hovered => c.surface_elevated,
+                button::Status::Pressed => c.border_subtle,
+                _ => Color::TRANSPARENT,
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: c.text_muted,
+                border: Border {
+                    color: c.border_subtle,
+                    width: 1.0,
+                    radius: Radius::new(999.0),
+                },
+                ..Default::default()
+            }
+        }
+    }
+}
+
+pub fn tag_pill_container(theme: &Theme) -> container::Style {
+    let c = VerColors::from_theme(theme);
+    container::Style {
+        background: Some(Background::Color(c.surface_elevated)),
+        text_color: Some(c.text_muted),
+        border: Border {
+            color: c.border_subtle,
+            width: 1.0,
+            radius: Radius::new(999.0),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn context_menu_container(theme: &Theme) -> container::Style {
+    let c = VerColors::from_theme(theme);
+    container::Style {
+        background: Some(Background::Color(c.surface)),
+        text_color: Some(c.text),
+        border: Border {
+            color: c.border,
+            width: 1.0,
+            radius: Radius::new(10.0),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, if c.is_dark { 0.45 } else { 0.18 }),
+            offset: Vector::new(0.0, 6.0),
+            blur_radius: 18.0,
+        },
+        ..Default::default()
+    }
+}
+
+pub fn text_editor_style(theme: &Theme, status: text_editor::Status) -> text_editor::Style {
+    let c = VerColors::from_theme(theme);
+    let border_color = match status {
+        text_editor::Status::Focused { .. } => c.highlight(),
+        text_editor::Status::Hovered => c.text_muted,
+        _ => c.border,
+    };
+    text_editor::Style {
+        background: Background::Color(if c.is_dark {
+            c.sidebar_bg
+        } else {
+            Color::WHITE
+        }),
+        border: Border {
+            color: border_color,
+            width: if matches!(status, text_editor::Status::Focused { .. }) {
+                1.5
+            } else {
+                1.0
+            },
+            radius: Radius::new(6.0),
+        },
+        placeholder: c.text_muted,
+        value: c.text,
+        selection: if c.is_dark {
+            iced::color!(0x3e5585)
+        } else {
+            iced::color!(0xbed1ff)
+        },
     }
 }

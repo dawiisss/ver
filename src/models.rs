@@ -701,6 +701,131 @@ fn default_group() -> String {
     "Default".to_string()
 }
 
+/// Reusable credential set (username, optional RDP domain, optional SSH identity file).
+/// Passwords are never written to JSON and live in the OS keyring under `credential:<id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialProfile {
+    #[serde(default = "default_id")]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub rdp_domain: String,
+    #[serde(default)]
+    pub ssh_identity_file: String,
+}
+
+impl Default for CredentialProfile {
+    fn default() -> Self {
+        Self {
+            id: default_id(),
+            name: String::new(),
+            username: String::new(),
+            rdp_domain: String::new(),
+            ssh_identity_file: String::new(),
+        }
+    }
+}
+
+/// Keyring identifier namespace for shared credential profiles so they never collide with connection IDs.
+pub fn credential_keyring_key(id: &str) -> String {
+    format!("credential:{}", id)
+}
+
+impl CredentialProfile {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn keyring_key(&self) -> String {
+        credential_keyring_key(&self.id)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("Credential profile name cannot be empty".into());
+        }
+        Ok(())
+    }
+
+    pub fn sanitize(&mut self) -> bool {
+        let mut modified = false;
+        if self.id.trim().is_empty()
+            || self.id.contains('/')
+            || self.id.contains('\\')
+            || self.id.contains("..")
+        {
+            self.id = Uuid::new_v4().to_string();
+            modified = true;
+        }
+        let trimmed_name = self.name.trim().to_string();
+        if trimmed_name != self.name {
+            self.name = trimmed_name;
+            modified = true;
+        }
+        if self.name.is_empty() {
+            self.name = "Unnamed Profile".to_string();
+            modified = true;
+        }
+        let trimmed_user = self.username.trim().to_string();
+        if trimmed_user != self.username {
+            self.username = trimmed_user;
+            modified = true;
+        }
+        let trimmed_domain = self.rdp_domain.trim().to_string();
+        if trimmed_domain != self.rdp_domain {
+            self.rdp_domain = trimmed_domain;
+            modified = true;
+        }
+        let trimmed_key = self.ssh_identity_file.trim().to_string();
+        if trimmed_key != self.ssh_identity_file {
+            self.ssh_identity_file = trimmed_key;
+            modified = true;
+        }
+        modified
+    }
+}
+
+/// Ensure every credential profile has a safe, unique ID and trimmed metadata.
+pub fn sanitize_credential_profiles(profiles: &mut [CredentialProfile]) {
+    use std::collections::HashSet;
+    let mut reserved: HashSet<String> = profiles.iter().map(|p| p.id.clone()).collect();
+    let mut seen = HashSet::new();
+    for profile in profiles {
+        profile.sanitize();
+        if seen.contains(&profile.id) {
+            loop {
+                profile.id = Uuid::new_v4().to_string();
+                if !reserved.contains(&profile.id) {
+                    break;
+                }
+            }
+        }
+        reserved.insert(profile.id.clone());
+        seen.insert(profile.id.clone());
+    }
+}
+
+/// Parse a comma-separated tag list into trimmed, deduplicated (case-insensitive) tags.
+pub fn parse_tags_input(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in input.split(',') {
+        let tag = raw.trim().trim_start_matches('#').trim();
+        if !tag.is_empty() && seen.insert(tag.to_lowercase()) {
+            out.push(tag.to_string());
+        }
+    }
+    out
+}
+
+/// Format connection tags as a comma-separated string for editing.
+pub fn format_tags(tags: &[String]) -> String {
+    tags.join(", ")
+}
+
 /// Primary remote connection data model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "ConnectionRecord")]
@@ -715,6 +840,15 @@ pub struct Connection {
     pub group: String,
     /// Pinned connections are listed first in the sidebar and in the tray menu.
     pub pinned: bool,
+    /// Optional reference to a shared `CredentialProfile`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_profile_id: Option<String>,
+    /// Freeform tags for filtering and organizing large libraries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Optional notes shown in the editor and searchable from the sidebar.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notes: String,
     pub advanced_settings: AdvancedSettings,
 }
 
@@ -740,6 +874,12 @@ struct ConnectionRecord {
     #[serde(default)]
     pinned: bool,
     #[serde(default)]
+    credential_profile_id: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    notes: String,
+    #[serde(default)]
     advanced_settings: AdvancedSettings,
 }
 
@@ -757,6 +897,9 @@ impl From<ConnectionRecord> for Connection {
             mac_address: record.mac_address,
             group: record.group,
             pinned: record.pinned,
+            credential_profile_id: record.credential_profile_id,
+            tags: record.tags,
+            notes: record.notes,
             advanced_settings: record.advanced_settings,
         }
     }
@@ -774,6 +917,9 @@ impl Default for Connection {
             mac_address: String::new(),
             group: default_group(),
             pinned: false,
+            credential_profile_id: None,
+            tags: Vec::new(),
+            notes: String::new(),
             advanced_settings: AdvancedSettings::default(),
         }
     }
@@ -874,6 +1020,35 @@ impl Connection {
         self.protocol.default_port()
     }
 
+    /// Resolve effective connection parameters when a shared `CredentialProfile` is linked.
+    pub fn resolved_with_profile(&self, profile: Option<&CredentialProfile>) -> Connection {
+        let mut resolved = self.clone();
+        if let Some(profile) = profile {
+            if !profile.username.trim().is_empty() {
+                resolved.username = profile.username.trim().to_string();
+            }
+            if !profile.rdp_domain.trim().is_empty() {
+                resolved.advanced_settings.rdp_domain = profile.rdp_domain.trim().to_string();
+            }
+            if !profile.ssh_identity_file.trim().is_empty() {
+                resolved.advanced_settings.ssh_identity_file =
+                    profile.ssh_identity_file.trim().to_string();
+            }
+        }
+        resolved
+    }
+
+    /// Keyring lookup key for this connection's password: uses the linked credential profile
+    /// when present and found, falling back to the connection's own ID.
+    pub fn password_keyring_key(&self, profiles: &[CredentialProfile]) -> String {
+        if let Some(pid) = self.credential_profile_id.as_deref() {
+            if let Some(profile) = profiles.iter().find(|p| p.id == pid) {
+                return profile.keyring_key();
+            }
+        }
+        self.id.clone()
+    }
+
     /// Sanitize fields, ensuring valid UUIDs, non-empty name/group, valid port, and clean settings.
     pub fn sanitize(&mut self) -> bool {
         let mut modified = false;
@@ -899,6 +1074,23 @@ impl Connection {
 
         if self.port == 0 {
             self.port = self.resolve_port();
+            modified = true;
+        }
+
+        let clean_profile_id = self
+            .credential_profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if clean_profile_id != self.credential_profile_id {
+            self.credential_profile_id = clean_profile_id;
+            modified = true;
+        }
+
+        let clean_tags = parse_tags_input(&self.tags.join(","));
+        if clean_tags != self.tags {
+            self.tags = clean_tags;
             modified = true;
         }
 
@@ -960,6 +1152,30 @@ pub struct AppConfig {
     pub auto_connect_last: bool,
     pub check_updates_on_startup: bool,
     pub default_vnc_color_level: VncColorLevel,
+    /// Optional preferred terminal emulator binary for SSH (empty = auto-detect).
+    #[serde(default)]
+    pub preferred_terminal: String,
+    /// Hide the main window to the system tray on close instead of quitting.
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    /// Automatically check host reachability when VER starts.
+    #[serde(default = "default_true")]
+    pub probe_on_startup: bool,
+    /// Periodic reachability probe interval in seconds (0 = manual only).
+    #[serde(default)]
+    pub probe_interval_secs: u64,
+    /// Persisted main window geometry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_y: Option<i32>,
+    /// Sidebar group names collapsed by the user.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collapsed_groups: Vec<String>,
     pub last_connected_id: Option<String>,
     /// Most recently launched connection IDs, newest first.
     pub recent_connection_ids: Vec<String>,
@@ -973,6 +1189,15 @@ impl Default for AppConfig {
             auto_connect_last: false,
             check_updates_on_startup: false,
             default_vnc_color_level: VncColorLevel::default(),
+            preferred_terminal: String::new(),
+            close_to_tray: true,
+            probe_on_startup: true,
+            probe_interval_secs: 0,
+            window_width: None,
+            window_height: None,
+            window_x: None,
+            window_y: None,
+            collapsed_groups: Vec::new(),
             last_connected_id: None,
             recent_connection_ids: Vec::new(),
         }
@@ -983,6 +1208,56 @@ impl Default for AppConfig {
 pub const MAX_RECENT_CONNECTIONS: usize = 5;
 
 impl AppConfig {
+    pub const DEFAULT_WINDOW_WIDTH: f32 = 1120.0;
+    pub const DEFAULT_WINDOW_HEIGHT: f32 = 740.0;
+    pub const MIN_WINDOW_WIDTH: f32 = 820.0;
+    pub const MIN_WINDOW_HEIGHT: f32 = 560.0;
+
+    /// Returns clamped persisted window size, or the default `(1120, 740)`.
+    pub fn sanitized_window_size(&self) -> (f32, f32) {
+        let w = self
+            .window_width
+            .map(|v| (v as f32).clamp(Self::MIN_WINDOW_WIDTH, 3840.0))
+            .unwrap_or(Self::DEFAULT_WINDOW_WIDTH);
+        let h = self
+            .window_height
+            .map(|v| (v as f32).clamp(Self::MIN_WINDOW_HEIGHT, 2160.0))
+            .unwrap_or(Self::DEFAULT_WINDOW_HEIGHT);
+        (w, h)
+    }
+
+    /// Returns clamped persisted window coordinates if both X and Y were stored.
+    pub fn sanitized_window_position(&self) -> Option<(f32, f32)> {
+        let (x, y) = (self.window_x?, self.window_y?);
+        Some((
+            (x as f32).clamp(-10_000.0, 10_000.0),
+            (y as f32).clamp(-10_000.0, 10_000.0),
+        ))
+    }
+
+    /// Whether a sidebar group section is collapsed.
+    pub fn is_group_collapsed(&self, group: &str) -> bool {
+        let key = group.trim();
+        self.collapsed_groups
+            .iter()
+            .any(|g| g.eq_ignore_ascii_case(key))
+    }
+
+    /// Toggle a sidebar group's collapsed state and return whether it is now collapsed.
+    pub fn toggle_group_collapsed(&mut self, group: &str) -> bool {
+        let key = group.trim();
+        if let Some(pos) = self
+            .collapsed_groups
+            .iter()
+            .position(|g| g.eq_ignore_ascii_case(key))
+        {
+            self.collapsed_groups.remove(pos);
+            false
+        } else {
+            self.collapsed_groups.push(key.to_string());
+            true
+        }
+    }
     pub(crate) fn auto_connect_target<'a>(
         &self,
         connections: &'a [Connection],
@@ -1482,5 +1757,121 @@ mod tests {
         assert!(settings.ssh_jump_host.is_empty());
         assert!(settings.ssh_forwards.is_empty());
         assert!(settings.ssh_tunnel_host.is_empty());
+    }
+
+    #[test]
+    fn credential_profile_resolve_and_keyring_key() {
+        let profile = CredentialProfile {
+            id: "prof-1".into(),
+            name: "Corp AD".into(),
+            username: "corp_admin".into(),
+            rdp_domain: "CORP".into(),
+            ssh_identity_file: "~/.ssh/corp_ed25519".into(),
+        };
+        let mut conn = Connection::new_with_protocol(Protocol::Rdp);
+        conn.id = "conn-1".into();
+        conn.username = "local".into();
+        conn.credential_profile_id = Some(profile.id.clone());
+
+        let resolved = conn.resolved_with_profile(Some(&profile));
+        assert_eq!(resolved.id, "conn-1");
+        assert_eq!(resolved.username, "corp_admin");
+        assert_eq!(resolved.advanced_settings.rdp_domain, "CORP");
+        assert_eq!(
+            resolved.advanced_settings.ssh_identity_file,
+            "~/.ssh/corp_ed25519"
+        );
+        assert_eq!(
+            conn.password_keyring_key(std::slice::from_ref(&profile)),
+            "credential:prof-1"
+        );
+
+        // Missing profile falls back cleanly to connection ID.
+        assert_eq!(conn.password_keyring_key(&[]), "conn-1");
+
+        // Blank profile fields preserve per-connection settings.
+        let partial = CredentialProfile {
+            id: "prof-2".into(),
+            name: "Partial".into(),
+            username: String::new(),
+            rdp_domain: String::new(),
+            ssh_identity_file: String::new(),
+        };
+        let resolved_partial = conn.resolved_with_profile(Some(&partial));
+        assert_eq!(resolved_partial.username, "local");
+    }
+
+    #[test]
+    fn credential_profile_sanitize_and_uniqueness() {
+        let mut profiles = vec![
+            CredentialProfile {
+                id: "../evil".into(),
+                name: "  Admin  ".into(),
+                username: " root ".into(),
+                rdp_domain: " CORP ".into(),
+                ssh_identity_file: " ~/.ssh/id ".into(),
+            },
+            CredentialProfile {
+                id: "dup".into(),
+                name: "First".into(),
+                ..Default::default()
+            },
+            CredentialProfile {
+                id: "dup".into(),
+                name: String::new(),
+                ..Default::default()
+            },
+        ];
+        sanitize_credential_profiles(&mut profiles);
+        assert!(!profiles[0].id.contains(".."));
+        assert_eq!(profiles[0].name, "Admin");
+        assert_eq!(profiles[0].username, "root");
+        assert_eq!(profiles[0].rdp_domain, "CORP");
+        assert_eq!(profiles[0].ssh_identity_file, "~/.ssh/id");
+        assert_ne!(profiles[1].id, profiles[2].id);
+        assert_eq!(profiles[2].name, "Unnamed Profile");
+    }
+
+    #[test]
+    fn tags_parsing_and_sanitization() {
+        assert_eq!(
+            parse_tags_input(" #prod , eu-west, PROD, , #bastion "),
+            vec!["prod", "eu-west", "bastion"]
+        );
+        assert_eq!(format_tags(&["prod".into(), "web".into()]), "prod, web");
+
+        let mut conn = Connection {
+            credential_profile_id: Some("   ".into()),
+            tags: vec![" #Alpha ".into(), "alpha".into(), "".into(), "Beta".into()],
+            ..Default::default()
+        };
+        assert!(conn.sanitize());
+        assert_eq!(conn.credential_profile_id, None);
+        assert_eq!(conn.tags, vec!["Alpha", "Beta"]);
+    }
+
+    #[test]
+    fn app_config_defaults_window_geometry_and_collapsed_groups() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert!(legacy.close_to_tray);
+        assert!(legacy.probe_on_startup);
+        assert_eq!(legacy.probe_interval_secs, 0);
+        assert!(legacy.preferred_terminal.is_empty());
+        assert_eq!(legacy.sanitized_window_size(), (1120.0, 740.0));
+        assert_eq!(legacy.sanitized_window_position(), None);
+
+        let mut cfg = legacy;
+        cfg.window_width = Some(200);
+        cfg.window_height = Some(9999);
+        cfg.window_x = Some(120);
+        cfg.window_y = Some(80);
+        assert_eq!(cfg.sanitized_window_size(), (820.0, 2160.0));
+        assert_eq!(cfg.sanitized_window_position(), Some((120.0, 80.0)));
+
+        assert!(!cfg.is_group_collapsed("Production"));
+        assert!(cfg.toggle_group_collapsed("Production"));
+        assert!(cfg.is_group_collapsed("production"));
+        assert!(!cfg.toggle_group_collapsed("PRODUCTION"));
+        assert!(!cfg.is_group_collapsed("Production"));
     }
 }

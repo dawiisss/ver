@@ -539,3 +539,215 @@ fn update_checks_are_opt_in_and_can_retry_without_replacing_an_open_draft() {
     assert!(app.modal.is_none());
     assert_eq!(app.editor.as_ref().unwrap().connection.name, "Draft");
 }
+
+#[test]
+fn credential_profiles_crud_links_and_clears_references_on_delete() {
+    #[cfg(target_os = "linux")]
+    if !in_temporary_config("credential_profiles_crud_links_and_clears_references_on_delete") {
+        return;
+    }
+    use ver::ui::credential_profiles_dialog::CredentialProfilesMessage;
+    use ver::ui::editor::{CredentialChoice, EditorMessage};
+    use ver::ui::window::{ActiveModal, ModalKind};
+
+    let mut conn = Connection::new_with_protocol(Protocol::Ssh);
+    conn.id = "srv-1".into();
+    conn.name = "Web 01".into();
+    conn.host = "10.0.0.10".into();
+
+    let mut app = MainWindow::new(vec![conn], AppConfig::default());
+    let _ = app.update(Message::OpenModal(ModalKind::CredentialProfiles));
+    assert!(matches!(
+        app.modal,
+        Some(ActiveModal::CredentialProfiles(_))
+    ));
+
+    let _ = app.update(Message::CredentialProfiles(
+        CredentialProfilesMessage::NameChanged("Homelab Root".into()),
+    ));
+    let _ = app.update(Message::CredentialProfiles(
+        CredentialProfilesMessage::UsernameChanged("root".into()),
+    ));
+    let _ = app.update(Message::CredentialProfiles(
+        CredentialProfilesMessage::SshIdentityFileChanged("~/.ssh/homelab".into()),
+    ));
+    let _ = app.update(Message::CredentialProfiles(CredentialProfilesMessage::Save));
+
+    assert_eq!(app.credential_profiles.len(), 1);
+    let prof_id = app.credential_profiles[0].id.clone();
+    assert_eq!(app.credential_profiles[0].name, "Homelab Root");
+
+    let _ = app.update(Message::CloseModal);
+    let _ = app.update(Message::Sidebar(ver::ui::sidebar::SidebarMessage::Select(
+        "srv-1".into(),
+    )));
+    let _ = app.update(Message::Editor(EditorMessage::CredentialProfileChanged(
+        CredentialChoice::Profile {
+            id: prof_id.clone(),
+            name: "Homelab Root".into(),
+        },
+    )));
+    let _ = app.update(Message::Editor(EditorMessage::Save));
+    assert_eq!(
+        app.connections[0].credential_profile_id.as_deref(),
+        Some(prof_id.as_str())
+    );
+
+    // Deleting the profile clears the reference from the connection and open editor.
+    let _ = app.update(Message::OpenModal(ModalKind::CredentialProfiles));
+    let _ = app.update(Message::CredentialProfiles(
+        CredentialProfilesMessage::Delete(prof_id),
+    ));
+    assert!(app.credential_profiles.is_empty());
+    assert_eq!(app.connections[0].credential_profile_id, None);
+    assert_eq!(
+        app.editor
+            .as_ref()
+            .unwrap()
+            .connection
+            .credential_profile_id,
+        None
+    );
+}
+
+#[test]
+fn preferences_persist_terminal_tray_probe_and_window_geometry() {
+    #[cfg(target_os = "linux")]
+    if !in_temporary_config("preferences_persist_terminal_tray_probe_and_window_geometry") {
+        return;
+    }
+    use ver::ui::preferences::{ProbeIntervalChoice, TerminalChoice};
+
+    let mut app = MainWindow::new(vec![], AppConfig::default());
+    let _ = app.update(Message::Preferences(
+        PreferencesMessage::PreferredTerminalChanged(TerminalChoice::Named("alacritty".into())),
+    ));
+    let _ = app.update(Message::Preferences(
+        PreferencesMessage::CloseToTrayToggled(false),
+    ));
+    let _ = app.update(Message::Preferences(
+        PreferencesMessage::ProbeOnStartupToggled(false),
+    ));
+    let _ = app.update(Message::Preferences(
+        PreferencesMessage::ProbeIntervalChanged(ProbeIntervalChoice::Minutes1),
+    ));
+
+    assert_eq!(app.config.preferred_terminal, "alacritty");
+    assert!(!app.config.close_to_tray);
+    assert!(!app.config.probe_on_startup);
+    assert_eq!(app.config.probe_interval_secs, 60);
+
+    let win_id = iced::window::Id::unique();
+    let _ = app.update(Message::WindowOpened(win_id));
+    let _ = app.update(Message::WindowResized(
+        win_id,
+        iced::Size::new(1340.0, 860.0),
+    ));
+    let _ = app.update(Message::WindowMoved(iced::Point::new(140.0, 90.0)));
+    let _ = app.update(Message::WindowCloseRequested(win_id));
+
+    assert_eq!(app.config.window_width, Some(1340));
+    assert_eq!(app.config.window_height, Some(860));
+    assert_eq!(app.config.window_x, Some(140));
+    assert_eq!(app.config.window_y, Some(90));
+
+    let settings = MainWindow::main_window_settings_for(&app.config);
+    assert_eq!(settings.size, iced::Size::new(1340.0, 860.0));
+    assert!(matches!(
+        settings.position,
+        iced::window::Position::Specific(p) if p == iced::Point::new(140.0, 90.0)
+    ));
+
+    #[cfg(target_os = "linux")]
+    {
+        let reloaded = ver::storage::load_config().unwrap();
+        assert_eq!(reloaded.preferred_terminal, "alacritty");
+        assert!(!reloaded.close_to_tray);
+        assert!(!reloaded.probe_on_startup);
+        assert_eq!(reloaded.probe_interval_secs, 60);
+        assert_eq!(reloaded.window_width, Some(1340));
+        assert_eq!(reloaded.window_height, Some(860));
+    }
+}
+
+#[test]
+fn sidebar_filters_collapsible_groups_tags_notes_and_context_menu() {
+    #[cfg(target_os = "linux")]
+    if !in_temporary_config("sidebar_filters_collapsible_groups_tags_notes_and_context_menu") {
+        return;
+    }
+    use ver::prober::HostStatus;
+    use ver::ui::editor::EditorMessage;
+    use ver::ui::sidebar::{ProtocolFilter, SidebarMessage};
+    use ver::ui::window::{ActiveModal, ContextMenuAction, ShortcutAction};
+
+    let mut c1 = Connection::new_with_protocol(Protocol::Ssh);
+    c1.id = "ssh-1".into();
+    c1.name = "Bastion".into();
+    c1.host = "10.0.0.1".into();
+    c1.group = "Prod".into();
+
+    let mut c2 = Connection::new_with_protocol(Protocol::Rdp);
+    c2.id = "rdp-1".into();
+    c2.name = "Workstation".into();
+    c2.host = "10.0.0.2".into();
+    c2.group = "Office".into();
+
+    let mut app = MainWindow::new(vec![c1, c2], AppConfig::default());
+    app.host_statuses
+        .insert("ssh-1".into(), HostStatus::Online { latency_ms: 4 });
+
+    // Edit tags and notes in editor.
+    let _ = app.update(Message::Sidebar(SidebarMessage::Select("ssh-1".into())));
+    let _ = app.update(Message::Editor(EditorMessage::TagsChanged(
+        "prod, #gateway".into(),
+    )));
+    let _ = app.update(Message::Editor(EditorMessage::NotesAction(
+        iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Paste(
+            std::sync::Arc::new("Primary jump box".into()),
+        )),
+    )));
+    let _ = app.update(Message::Editor(EditorMessage::Save));
+    assert_eq!(app.connections[0].tags, vec!["prod", "gateway"]);
+    assert_eq!(app.connections[0].notes, "Primary jump box");
+
+    // Collapsible groups persist in config.
+    let _ = app.update(Message::Sidebar(SidebarMessage::ToggleGroup("Prod".into())));
+    assert!(app.config.is_group_collapsed("Prod"));
+    let _ = app.update(Message::Sidebar(SidebarMessage::ToggleGroup("Prod".into())));
+    assert!(!app.config.is_group_collapsed("Prod"));
+
+    // Filter chips & Escape reset.
+    let _ = app.update(Message::Sidebar(SidebarMessage::ProtocolFilterChanged(
+        ProtocolFilter::Ssh,
+    )));
+    let _ = app.update(Message::Sidebar(SidebarMessage::ToggleOnlineOnly));
+    assert_eq!(app.sidebar_filter.protocol, ProtocolFilter::Ssh);
+    assert!(app.sidebar_filter.online_only);
+
+    // Context menu open, Escape dismisses menu first, then second Escape resets filters.
+    let _ = app.update(Message::CursorMoved(iced::Point::new(120.0, 220.0)));
+    let _ = app.update(Message::Sidebar(SidebarMessage::OpenContextMenu(
+        "rdp-1".into(),
+    )));
+    assert!(app.context_menu.is_some());
+    let _ = app.update(Message::Shortcut(ShortcutAction::Escape));
+    assert!(app.context_menu.is_none());
+    assert!(app.sidebar_filter.online_only);
+    let _ = app.update(Message::Shortcut(ShortcutAction::Escape));
+    assert!(!app.sidebar_filter.online_only);
+    assert_eq!(app.sidebar_filter.protocol, ProtocolFilter::All);
+
+    // Context menu actions: Pin and Delete prompt.
+    let _ = app.update(Message::ContextMenu(ContextMenuAction::TogglePin(
+        "rdp-1".into(),
+    )));
+    assert!(app.connections[1].pinned);
+    let _ = app.update(Message::ContextMenu(ContextMenuAction::Delete(
+        "rdp-1".into(),
+    )));
+    assert!(matches!(
+        app.modal,
+        Some(ActiveModal::ConfirmDelete { ref conn_id, .. }) if conn_id == "rdp-1"
+    ));
+}

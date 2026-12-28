@@ -90,6 +90,7 @@ fn credential_target_changed(previous: &Connection, next: &Connection) -> bool {
         || !previous.host.trim().eq_ignore_ascii_case(next.host.trim())
         || previous.resolve_port() != next.resolve_port()
         || previous.username != next.username
+        || previous.credential_profile_id != next.credential_profile_id
         || a.rdp_domain != b.rdp_domain
         || a.rdp_gateway != b.rdp_gateway
         // A different SSH tunnel server decides where the viewer's traffic goes.

@@ -375,10 +375,18 @@ fn stream_output(
 }
 
 pub fn launch_viewer(conn: &Connection, pass: &str) -> Result<std::process::Child, String> {
+    launch_viewer_with_terminal(conn, pass, None)
+}
+
+pub fn launch_viewer_with_terminal(
+    conn: &Connection,
+    pass: &str,
+    preferred_terminal: Option<&str>,
+) -> Result<std::process::Child, String> {
     let pass_opt = Some(pass);
     match conn.protocol {
         Protocol::Rdp | Protocol::Xrdp => launcher::launch_rdp(conn, pass_opt),
-        Protocol::Ssh => launcher::launch_ssh(conn),
+        Protocol::Ssh => launcher::launch_ssh_with_terminal(conn, preferred_terminal),
         Protocol::Spice => launcher::launch_spice(conn, pass_opt),
         Protocol::Vnc => launcher::launch_vnc(conn, pass_opt),
     }

@@ -1,4 +1,5 @@
 pub mod components;
+pub mod credential_profiles_dialog;
 pub mod credentials_dialog;
 pub mod discovery;
 pub mod editor;
@@ -14,6 +15,7 @@ pub mod theme;
 pub mod updates;
 pub mod window;
 
+pub use credential_profiles_dialog::{CredentialProfilesDialog, CredentialProfilesMessage};
 pub use credentials_dialog::{CredentialsMessage, CredentialsPrompt};
 pub use discovery::{DiscoveredService, DiscoveryDialog, DiscoveryModalState};
 pub use editor::ConnectionEditor;

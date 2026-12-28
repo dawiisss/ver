@@ -221,6 +221,7 @@ pub fn import_remmina_content(
         group,
         pinned: false,
         advanced_settings,
+        ..Default::default()
     })
 }
 

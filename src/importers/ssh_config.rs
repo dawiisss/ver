@@ -139,6 +139,7 @@ pub fn import_ssh_config_content(content: &str) -> Result<Vec<Connection>, Impor
                 group: "SSH Config".to_string(),
                 pinned: false,
                 advanced_settings: adv,
+                ..Default::default()
             });
         }
     }

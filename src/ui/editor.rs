@@ -1,15 +1,16 @@
 use crate::prober::HostStatus;
 use iced::alignment::Vertical;
 use iced::widget::{
-    button, column, container, pick_list, row, rule, scrollable, space, text, text_input, toggler,
-    tooltip,
+    button, column, container, pick_list, row, rule, scrollable, space, text, text_editor,
+    text_input, toggler, tooltip,
 };
 use iced::{Element, Length, Padding};
 use iced_aw::NumberInput;
 
 use crate::models::{
-    format_host_port, Connection, Protocol, RdpCertHandling, RdpColorDepth, RdpNetworkProfile,
-    RdpSecurityProtocol, SshForward, VncColorLevel, VncEncodingOption,
+    format_host_port, format_tags, parse_tags_input, Connection, CredentialProfile, Protocol,
+    RdpCertHandling, RdpColorDepth, RdpNetworkProfile, RdpSecurityProtocol, SshForward,
+    VncColorLevel, VncEncodingOption,
 };
 use crate::ui::components::{
     combo_row, entry, entry_row, file_picker_row, icon_button_with_tip, info_banner, number_row_u8,
@@ -26,18 +27,63 @@ pub enum EditorTab {
     Tunnel,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialChoice {
+    Custom,
+    Profile { id: String, name: String },
+}
+
+impl std::fmt::Display for CredentialChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Custom => write!(f, "Custom (per connection)"),
+            Self::Profile { name, .. } => write!(f, "{name}"),
+        }
+    }
+}
+
 /// Editable connection form state with dirty tracking and validation.
-#[derive(Debug, Clone)]
 pub struct ConnectionEditor {
     pub connection: Connection,
     pub password: String,
     pub password_loaded: bool,
     pub password_load_failed: bool,
     pub show_password: bool,
+    pub tags_text: String,
+    pub notes_content: text_editor::Content,
     pub is_dirty: bool,
     pub active_tab: EditorTab,
     pub new_forward_spec: String,
     pub validation_error: Option<String>,
+}
+
+impl std::fmt::Debug for ConnectionEditor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionEditor")
+            .field("connection", &self.connection)
+            .field("password_loaded", &self.password_loaded)
+            .field("is_dirty", &self.is_dirty)
+            .field("active_tab", &self.active_tab)
+            .finish()
+    }
+}
+
+impl Clone for ConnectionEditor {
+    fn clone(&self) -> Self {
+        Self {
+            connection: self.connection.clone(),
+            password: self.password.clone(),
+            password_loaded: self.password_loaded,
+            password_load_failed: self.password_load_failed,
+            show_password: self.show_password,
+            tags_text: self.tags_text.clone(),
+            notes_content: text_editor::Content::with_text(&self.connection.notes),
+            is_dirty: self.is_dirty,
+            active_tab: self.active_tab,
+            new_forward_spec: self.new_forward_spec.clone(),
+            validation_error: self.validation_error.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -50,7 +96,11 @@ pub enum EditorMessage {
     UsernameChanged(String),
     PasswordChanged(String),
     ToggleShowPassword,
+    CredentialProfileChanged(CredentialChoice),
+    ManageCredentialProfiles,
     GroupChanged(String),
+    TagsChanged(String),
+    NotesAction(text_editor::Action),
     MacChanged(String),
     PinnedToggled(bool),
     // RDP / XRDP
@@ -139,12 +189,16 @@ fn section<'a>(
 
 impl ConnectionEditor {
     pub fn new(connection: Connection, password: String) -> Self {
+        let tags_text = format_tags(&connection.tags);
+        let notes_content = text_editor::Content::with_text(&connection.notes);
         Self {
             connection,
             password,
             password_loaded: true,
             password_load_failed: false,
             show_password: false,
+            tags_text,
+            notes_content,
             is_dirty: false,
             active_tab: EditorTab::General,
             new_forward_spec: String::new(),
@@ -202,7 +256,26 @@ impl ConnectionEditor {
                 self.password_loaded = true;
                 self.password_load_failed = false;
             }
+            EditorMessage::CredentialProfileChanged(choice) => {
+                self.connection.credential_profile_id = match choice {
+                    CredentialChoice::Custom => None,
+                    CredentialChoice::Profile { id, .. } => Some(id),
+                };
+            }
             EditorMessage::GroupChanged(v) => self.connection.group = v,
+            EditorMessage::TagsChanged(v) => {
+                self.connection.tags = parse_tags_input(&v);
+                self.tags_text = v;
+            }
+            EditorMessage::NotesAction(action) => {
+                let is_edit = action.is_edit();
+                self.notes_content.perform(action);
+                if is_edit {
+                    self.connection.notes = self.notes_content.text();
+                } else {
+                    return;
+                }
+            }
             EditorMessage::MacChanged(v) => self.connection.mac_address = v,
             EditorMessage::PinnedToggled(v) => self.connection.pinned = v,
             // RDP
@@ -338,6 +411,7 @@ impl ConnectionEditor {
             EditorMessage::BrowseRdpSharedFolder
             | EditorMessage::BrowseSshIdentityFile
             | EditorMessage::BrowseSshTunnelIdentityFile
+            | EditorMessage::ManageCredentialProfiles
             | EditorMessage::Save
             | EditorMessage::Connect
             | EditorMessage::ViewSession
@@ -350,31 +424,40 @@ impl ConnectionEditor {
     }
 
     pub fn view(&self, active: bool, pending: bool) -> Element<'_, EditorMessage> {
-        self.view_profile(active, pending, &HostStatus::Unknown, false)
+        self.view_profile(active, pending, &HostStatus::Unknown, false, &[])
     }
 
-    pub(super) fn view_profile(
-        &self,
+    pub(super) fn view_profile<'a>(
+        &'a self,
         active: bool,
         pending: bool,
         status: &HostStatus,
         draft: bool,
-    ) -> Element<'_, EditorMessage> {
+        credential_profiles: &'a [CredentialProfile],
+    ) -> Element<'a, EditorMessage> {
         let status = status.clone();
         iced::widget::responsive(move |size| {
-            self.profile_layout(active, pending, &status, draft, size.width < 740.0)
+            self.profile_layout(
+                active,
+                pending,
+                &status,
+                draft,
+                size.width < 740.0,
+                credential_profiles,
+            )
         })
         .into()
     }
 
-    fn profile_layout(
-        &self,
+    fn profile_layout<'a>(
+        &'a self,
         active: bool,
         pending: bool,
         status: &HostStatus,
         draft: bool,
         compact: bool,
-    ) -> Element<'_, EditorMessage> {
+        credential_profiles: &'a [CredentialProfile],
+    ) -> Element<'a, EditorMessage> {
         let conn = &self.connection;
         let name = if conn.name.trim().is_empty() {
             "New connection"
@@ -533,7 +616,7 @@ impl ConnectionEditor {
             tabs = tabs.push(tab(EditorTab::Tunnel, "SSH tunnel".into()));
         }
         let body = match self.active_tab {
-            EditorTab::General => self.view_general_tab(),
+            EditorTab::General => self.view_general_tab(credential_profiles),
             EditorTab::Protocol => self.view_protocol_tab(),
             EditorTab::Tunnel => self.view_tunnel_tab(),
         };
@@ -552,7 +635,10 @@ impl ConnectionEditor {
             .into()
     }
 
-    fn view_general_tab(&self) -> Element<'_, EditorMessage> {
+    fn view_general_tab<'a>(
+        &'a self,
+        credential_profiles: &'a [CredentialProfile],
+    ) -> Element<'a, EditorMessage> {
         let conn = &self.connection;
         let name = entry(
             "e.g. Production gateway",
@@ -586,58 +672,184 @@ impl ConnectionEditor {
             row![field("Host", host, 2), field("Port", port, 1)].spacing(16),
         ]
         .spacing(12);
-        let username = entry(
-            if conn.protocol == Protocol::Ssh {
-                "Default SSH user"
-            } else {
-                "Username"
-            },
-            &conn.username,
-            EditorMessage::UsernameChanged,
-        );
-        let mut auth = row![field("Username", username, 1)].spacing(16);
-        if conn.protocol != Protocol::Ssh {
-            let password = password_input(
-                entry(
-                    if self.password_loaded {
-                        "Optional"
-                    } else if self.password_load_failed {
-                        "Keyring unavailable"
-                    } else {
-                        "Loading…"
-                    },
-                    &self.password,
-                    EditorMessage::PasswordChanged,
-                ),
-                self.show_password,
-                EditorMessage::ToggleShowPassword,
-                34,
-            );
-            auth = auth.push(field("Password", password, 1));
+
+        let mut sorted_profiles: Vec<&CredentialProfile> = credential_profiles.iter().collect();
+        sorted_profiles.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let mut profile_choices = vec![CredentialChoice::Custom];
+        for p in &sorted_profiles {
+            profile_choices.push(CredentialChoice::Profile {
+                id: p.id.clone(),
+                name: p.name.clone(),
+            });
         }
-        let hint = match conn.protocol {
-            Protocol::Ssh => "Leave blank to use your SSH configuration or local username.",
-            _ if self.password_load_failed => {
-                "Keyring unavailable. Leave the password blank to keep it unchanged."
-            }
-            Protocol::Rdp | Protocol::Xrdp => {
-                r"Microsoft account? Use MicrosoftAccount\email@example.com. Passwords use the system keyring."
-            }
-            _ => "Passwords are saved in the system keyring.",
+        let linked_profile = conn
+            .credential_profile_id
+            .as_deref()
+            .and_then(|id| credential_profiles.iter().find(|p| p.id == id));
+        let selected_choice = match linked_profile {
+            Some(p) => CredentialChoice::Profile {
+                id: p.id.clone(),
+                name: p.name.clone(),
+            },
+            None => CredentialChoice::Custom,
         };
-        let authentication = column![auth, text(hint).size(12).style(theme::muted_text)].spacing(8);
+
+        let profile_picker = row![
+            pick_list(
+                profile_choices,
+                Some(selected_choice),
+                EditorMessage::CredentialProfileChanged,
+            )
+            .padding([8, 10])
+            .text_size(13)
+            .width(Length::Fill)
+            .style(theme::pick_list_style),
+            button(
+                row![icon(IconKind::Key, 14.0), text("Manage").size(12)]
+                    .spacing(5)
+                    .align_y(Vertical::Center)
+            )
+            .on_press(EditorMessage::ManageCredentialProfiles)
+            .padding([8, 11])
+            .style(theme::secondary_button),
+        ]
+        .spacing(8)
+        .align_y(Vertical::Center);
+
+        let authentication = if let Some(profile) = linked_profile {
+            let mut summary_parts = Vec::new();
+            if !profile.username.trim().is_empty() {
+                summary_parts.push(format!("User: {}", profile.username.trim()));
+            }
+            if matches!(conn.protocol, Protocol::Rdp | Protocol::Xrdp)
+                && !profile.rdp_domain.trim().is_empty()
+            {
+                summary_parts.push(format!("Domain: {}", profile.rdp_domain.trim()));
+            }
+            if conn.protocol == Protocol::Ssh && !profile.ssh_identity_file.trim().is_empty() {
+                summary_parts.push(format!("Key: {}", profile.ssh_identity_file.trim()));
+            }
+            if conn.protocol != Protocol::Ssh {
+                summary_parts.push("Password: OS keyring".to_string());
+            }
+            let summary = if summary_parts.is_empty() {
+                "No fields configured in this profile yet.".to_string()
+            } else {
+                summary_parts.join("  ·  ")
+            };
+            column![
+                field("Credential profile", profile_picker, 1),
+                container(
+                    column![
+                        text(summary).size(13),
+                        text(
+                            "Updating this profile automatically updates every host linked to it."
+                        )
+                        .size(12)
+                        .style(theme::muted_text),
+                    ]
+                    .spacing(3)
+                )
+                .padding([10, 12])
+                .width(Length::Fill)
+                .style(theme::tag_pill_container),
+            ]
+            .spacing(10)
+        } else {
+            let username = entry(
+                if conn.protocol == Protocol::Ssh {
+                    "Default SSH user"
+                } else {
+                    "Username"
+                },
+                &conn.username,
+                EditorMessage::UsernameChanged,
+            );
+            let mut auth = row![field("Username", username, 1)].spacing(16);
+            if conn.protocol != Protocol::Ssh {
+                let password = password_input(
+                    entry(
+                        if self.password_loaded {
+                            "Optional"
+                        } else if self.password_load_failed {
+                            "Keyring unavailable"
+                        } else {
+                            "Loading…"
+                        },
+                        &self.password,
+                        EditorMessage::PasswordChanged,
+                    ),
+                    self.show_password,
+                    EditorMessage::ToggleShowPassword,
+                    34,
+                );
+                auth = auth.push(field("Password", password, 1));
+            }
+            let hint = match conn.protocol {
+                Protocol::Ssh => "Leave blank to use your SSH configuration or local username.",
+                _ if self.password_load_failed => {
+                    "Keyring unavailable. Leave the password blank to keep it unchanged."
+                }
+                Protocol::Rdp | Protocol::Xrdp => {
+                    r"Microsoft account? Use MicrosoftAccount\email@example.com. Passwords use the system keyring."
+                }
+                _ => "Passwords are saved in the system keyring.",
+            };
+            column![
+                field("Credential profile", profile_picker, 1),
+                auth,
+                text(hint).size(12).style(theme::muted_text),
+            ]
+            .spacing(10)
+        };
+
         let group = entry("Ungrouped", &conn.group, EditorMessage::GroupChanged);
         let mac = entry(
             "AA:BB:CC:DD:EE:FF",
             &conn.mac_address,
             EditorMessage::MacChanged,
         );
-        let organization = column![
+        let tags_input = entry(
+            "e.g. prod, eu-west, bastion",
+            &self.tags_text,
+            EditorMessage::TagsChanged,
+        );
+        let mut org_col = column![
             row![
                 field("Group", group, 1),
                 field("Wake-on-LAN MAC (optional)", mac, 1)
             ]
             .spacing(16),
+            field("Tags (comma-separated)", tags_input, 1),
+        ]
+        .spacing(12);
+
+        if !conn.tags.is_empty() {
+            let mut chips = row![].spacing(6).align_y(Vertical::Center);
+            for tag in &conn.tags {
+                chips = chips.push(
+                    container(text(format!("#{tag}")).size(11))
+                        .padding([3, 8])
+                        .style(theme::tag_pill_container),
+                );
+            }
+            org_col = org_col.push(chips.wrap());
+        }
+
+        let notes_widget = text_editor(&self.notes_content)
+            .placeholder("Optional notes (maintenance windows, owner, runbook…)")
+            .on_action(EditorMessage::NotesAction)
+            .height(Length::Fixed(86.0))
+            .padding(8)
+            .size(13)
+            .style(theme::text_editor_style);
+
+        org_col = org_col.push(field("Notes", notes_widget, 1)).push(
             row![
                 muted_icon(IconKind::Pin, 15.0),
                 text("Pin to sidebar and tray").size(13).width(Length::Fill),
@@ -646,13 +858,13 @@ impl ConnectionEditor {
                     .size(19.0)
             ]
             .spacing(8)
-            .align_y(Vertical::Center)
-        ]
-        .spacing(14);
+            .align_y(Vertical::Center),
+        );
+
         let cards = column![
             section("Connection details", address),
             section("Authentication", authentication),
-            section("Organization & power", organization),
+            section("Organization & power", org_col),
         ]
         .spacing(12)
         .padding(Padding {

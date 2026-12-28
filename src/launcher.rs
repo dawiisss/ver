@@ -105,6 +105,28 @@ pub fn detect_terminal_emulator() -> Option<(&'static str, PathBuf)> {
     None
 }
 
+/// Resolve the terminal emulator to launch for SSH: honors an explicit user preference first,
+/// otherwise auto-detects from `TERMINAL_CANDIDATES`.
+pub fn resolve_terminal_emulator(preferred: Option<&str>) -> Result<(String, PathBuf), String> {
+    if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(path) = find_binary_in_path(pref) {
+            return Ok((pref.to_string(), path));
+        }
+        return Err(format!(
+            "Preferred terminal emulator '{}' was not found on PATH. Choose another terminal or Auto-detect in Preferences.",
+            pref
+        ));
+    }
+    detect_terminal_emulator()
+        .map(|(name, path)| (name.to_string(), path))
+        .ok_or_else(|| {
+            format!(
+                "No supported terminal emulator found on PATH (searched: {})",
+                TERMINAL_CANDIDATES.join(", ")
+            )
+        })
+}
+
 /// Reject hosts a viewer could parse as an option; imported files are not validated otherwise.
 fn check_launch_host(conn: &Connection) -> Result<(), String> {
     let host = conn.host.trim();
@@ -578,23 +600,27 @@ fn rdp_command(conn: &Connection, has_password: bool, proxy_port: Option<u16>) -
     cmd
 }
 
+/// Launches an SSH session using an optional preferred terminal emulator and identity key file.
+pub fn launch_ssh_with_options(
+    conn: &Connection,
+    identity_file: Option<&str>,
+    preferred_terminal: Option<&str>,
+) -> Result<Child, String> {
+    check_launch_host(conn)?;
+
+    let (term_name, _path) = resolve_terminal_emulator(preferred_terminal)?;
+
+    let mut cmd = build_terminal_command(&term_name, conn, identity_file);
+    cmd.spawn()
+        .map_err(|e| format!("Failed to spawn terminal emulator '{}': {}", term_name, e))
+}
+
 /// Launches an SSH session in an available terminal emulator with an optional SSH identity key file.
 pub fn launch_ssh_with_identity(
     conn: &Connection,
     identity_file: Option<&str>,
 ) -> Result<Child, String> {
-    check_launch_host(conn)?;
-
-    let (term_name, _path) = detect_terminal_emulator().ok_or_else(|| {
-        format!(
-            "No supported terminal emulator found on PATH (searched: {})",
-            TERMINAL_CANDIDATES.join(", ")
-        )
-    })?;
-
-    let mut cmd = build_terminal_command(term_name, conn, identity_file);
-    cmd.spawn()
-        .map_err(|e| format!("Failed to spawn terminal emulator '{}': {}", term_name, e))
+    launch_ssh_with_options(conn, identity_file, None)
 }
 
 /// Launches an SSH session in an available terminal emulator.
@@ -604,7 +630,20 @@ pub fn launch_ssh(conn: &Connection) -> Result<Child, String> {
     } else {
         Some(conn.advanced_settings.ssh_identity_file.as_str())
     };
-    launch_ssh_with_identity(conn, identity)
+    launch_ssh_with_options(conn, identity, None)
+}
+
+/// Launches an SSH session honoring an optional preferred terminal emulator.
+pub fn launch_ssh_with_terminal(
+    conn: &Connection,
+    preferred_terminal: Option<&str>,
+) -> Result<Child, String> {
+    let identity = if conn.advanced_settings.ssh_identity_file.trim().is_empty() {
+        None
+    } else {
+        Some(conn.advanced_settings.ssh_identity_file.as_str())
+    };
+    launch_ssh_with_options(conn, identity, preferred_terminal)
 }
 
 /// Build command-line argument list for `remote-viewer` based on connection parameters.
@@ -1389,5 +1428,12 @@ mod tests {
             ssh_args.last().map(String::as_str),
             Some("ops@server.example.com")
         );
+    }
+
+    #[test]
+    fn resolve_terminal_emulator_reports_missing_preference() {
+        let err = resolve_terminal_emulator(Some("ver-nonexistent-terminal-9999")).unwrap_err();
+        assert!(err.contains("ver-nonexistent-terminal-9999"));
+        assert!(err.contains("Preferences"));
     }
 }

@@ -20,7 +20,10 @@ use iced::{
 
 use crate::importers::{export_connections_json, export_rdp_file, merge_imported_connections};
 use crate::launcher::{self, SshTunnel};
-use crate::models::{recent_connections, AppConfig, Connection, Protocol};
+use crate::models::{
+    credential_keyring_key, format_host_port, recent_connections, AppConfig, Connection,
+    CredentialProfile, Protocol,
+};
 use crate::network;
 use crate::prober::{probe_host_async, spawn_batch_probe, HostStatus};
 use crate::secrets;
@@ -29,6 +32,7 @@ use crate::tray::{self, TrayMessage};
 use crate::ui::components::{
     icon_button_with_tip, info_banner, modal_overlay, toast_stack, toolbar_icon_button, ToastItem,
 };
+use crate::ui::credential_profiles_dialog::{CredentialProfilesDialog, CredentialProfilesMessage};
 use crate::ui::credentials_dialog::{CredentialsMessage, CredentialsPrompt};
 use crate::ui::discovery::{DiscoveryMessage, DiscoveryModalState, ScanEvent};
 use crate::ui::editor::{ConnectionEditor, EditorMessage};
@@ -42,7 +46,7 @@ use crate::ui::session::{
     SessionViewMessage,
 };
 use crate::ui::shortcuts::ShortcutsDialog;
-use crate::ui::sidebar::{self, SidebarMessage};
+use crate::ui::sidebar::{self, SidebarFilter, SidebarMessage};
 use crate::ui::theme;
 use crate::ui::updates::{Action as UpdateAction, State as UpdateState};
 
@@ -50,6 +54,7 @@ use crate::ui::updates::{Action as UpdateAction, State as UpdateState};
 pub enum ActiveModal {
     QuickConnect(QuickConnectDialog),
     Credentials(Box<CredentialsPrompt>),
+    CredentialProfiles(CredentialProfilesDialog),
     Discovery(DiscoveryModalState),
     Import(ImportDialog),
     Export(ExportDialog),
@@ -58,6 +63,23 @@ pub enum ActiveModal {
     About,
     ConfirmDelete { conn_id: String, conn_name: String },
     Unsaved(Departure),
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextMenuState {
+    pub conn_id: String,
+    pub position: iced::Point,
+}
+
+#[derive(Debug, Clone)]
+pub enum ContextMenuAction {
+    Connect(String),
+    TogglePin(String),
+    WakeOnLan(String),
+    CopyHost(String),
+    Duplicate(String),
+    Delete(String),
+    Close,
 }
 
 #[derive(Debug, Clone)]
@@ -80,6 +102,7 @@ pub enum RightPane {
 pub struct AppBoot {
     pub connections: Vec<Connection>,
     pub config: AppConfig,
+    pub credential_profiles: Vec<CredentialProfile>,
     pub tray_rx: Option<async_channel::Receiver<TrayMessage>>,
     pub system_dark: bool,
 }
@@ -107,8 +130,11 @@ impl ProbeTarget {
 pub struct VerApp {
     pub connections: Vec<Connection>,
     pub config: AppConfig,
+    pub credential_profiles: Vec<CredentialProfile>,
     pub selected_id: Option<String>,
     pub search_query: String,
+    pub sidebar_filter: SidebarFilter,
+    pub context_menu: Option<ContextMenuState>,
     pub editor: Option<ConnectionEditor>,
     pub right_pane: RightPane,
     pub modal: Option<ActiveModal>,
@@ -121,8 +147,12 @@ pub struct VerApp {
     pub corrupt_banner: Option<String>,
     pub system_dark: bool,
     pub window_id: Option<window::Id>,
+    window_size: iced::Size,
+    window_position: Option<iced::Point>,
+    cursor_position: iced::Point,
     before_draft: Option<String>,
     password_gen: u64,
+    credential_password_gen: u64,
     next_toast_id: u64,
     next_session_token: u64,
     tray_rx: Option<async_channel::Receiver<TrayMessage>>,
@@ -151,6 +181,9 @@ pub enum Message {
     WindowOpened(window::Id),
     WindowClosed(window::Id),
     WindowCloseRequested(window::Id),
+    WindowResized(window::Id, iced::Size),
+    WindowMoved(iced::Point),
+    CursorMoved(iced::Point),
     DragWindow,
     DragResizeWindow(window::Direction),
     MinimizeWindow,
@@ -158,10 +191,12 @@ pub enum Message {
     CloseWindowButton,
     SystemThemeChanged(iced::theme::Mode),
     Sidebar(SidebarMessage),
+    ContextMenu(ContextMenuAction),
     Editor(EditorMessage),
     SessionView(SessionViewMessage),
     QuickConnect(QuickConnectMessage),
     Credentials(CredentialsMessage),
+    CredentialProfiles(CredentialProfilesMessage),
     Discovery(DiscoveryMessage),
     Import(ImportMessage),
     Export(ExportMessage),
@@ -174,6 +209,7 @@ pub enum Message {
     DismissCorruptBanner,
     DismissToast(u64),
     RefreshProbes,
+    ScheduledProbe,
     ProbeUpdate(ProbeTarget, HostStatus),
     WolPollFinished {
         target: ProbeTarget,
@@ -183,6 +219,11 @@ pub enum Message {
     PasswordSaved(Result<(), String>),
     PasswordLoaded {
         conn_id: String,
+        generation: u64,
+        result: Result<Option<String>, String>,
+    },
+    CredentialPasswordLoaded {
+        profile_id: String,
         generation: u64,
         result: Result<Option<String>, String>,
     },
@@ -208,6 +249,7 @@ pub enum Message {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModalKind {
     QuickConnect,
+    CredentialProfiles,
     Discovery,
     Import,
     Export,
@@ -221,6 +263,7 @@ pub enum BrowseTarget {
     RdpSharedFolder,
     SshIdentityFile,
     SshTunnelIdentityFile,
+    CredentialSshIdentityFile,
 }
 
 impl BrowseTarget {
@@ -232,7 +275,7 @@ impl BrowseTarget {
                     Self::RdpSharedFolder => {
                         dialog.set_title("Select Shared Folder").pick_folder().await
                     }
-                    Self::SshIdentityFile => {
+                    Self::SshIdentityFile | Self::CredentialSshIdentityFile => {
                         dialog
                             .set_title("Select SSH Identity Key")
                             .pick_file()
@@ -295,11 +338,19 @@ impl VerApp {
             None
         };
 
+        let (win_w, win_h) = config.sanitized_window_size();
+        let window_position = config
+            .sanitized_window_position()
+            .map(|(x, y)| iced::Point::new(x, y));
+
         Self {
             connections,
             config,
+            credential_profiles: Vec::new(),
             selected_id: None,
             search_query: String::new(),
+            sidebar_filter: SidebarFilter::default(),
+            context_menu: None,
             editor: None,
             right_pane: RightPane::Welcome,
             modal: None,
@@ -312,8 +363,12 @@ impl VerApp {
             corrupt_banner,
             system_dark: theme::detect_system_dark(),
             window_id: None,
+            window_size: iced::Size::new(win_w, win_h),
+            window_position,
+            cursor_position: iced::Point::ORIGIN,
             before_draft: None,
             password_gen: 0,
+            credential_password_gen: 0,
             next_toast_id: 1,
             next_session_token: 1,
             tray_rx: None,
@@ -327,11 +382,24 @@ impl VerApp {
     }
 
     pub fn main_window_settings() -> window::Settings {
+        Self::main_window_settings_for(&AppConfig::default())
+    }
+
+    pub fn main_window_settings_for(config: &AppConfig) -> window::Settings {
         let icon = tray::decode_rgba_png(include_bytes!("../../data/io.github.dawiisss.ver.png"))
             .and_then(|(w, h, rgba)| window::icon::from_rgba(rgba, w, h).ok());
+        let (w, h) = config.sanitized_window_size();
+        let position = match config.sanitized_window_position() {
+            Some((x, y)) => window::Position::Specific(iced::Point::new(x, y)),
+            None => window::Position::Default,
+        };
         window::Settings {
-            size: iced::Size::new(1120.0, 740.0),
-            min_size: Some(iced::Size::new(820.0, 560.0)),
+            size: iced::Size::new(w, h),
+            min_size: Some(iced::Size::new(
+                AppConfig::MIN_WINDOW_WIDTH,
+                AppConfig::MIN_WINDOW_HEIGHT,
+            )),
+            position,
             decorations: false,
             icon,
             exit_on_close_request: false,
@@ -339,17 +407,48 @@ impl VerApp {
         }
     }
 
+    fn persist_window_geometry(&mut self) {
+        let width = self
+            .window_size
+            .width
+            .round()
+            .max(AppConfig::MIN_WINDOW_WIDTH) as u32;
+        let height = self
+            .window_size
+            .height
+            .round()
+            .max(AppConfig::MIN_WINDOW_HEIGHT) as u32;
+        let (x, y) = match self.window_position {
+            Some(p) => (Some(p.x.round() as i32), Some(p.y.round() as i32)),
+            None => (self.config.window_x, self.config.window_y),
+        };
+        if self.config.window_width == Some(width)
+            && self.config.window_height == Some(height)
+            && self.config.window_x == x
+            && self.config.window_y == y
+        {
+            return;
+        }
+        let _ = storage::update_config(&mut self.config, |cfg| {
+            cfg.window_width = Some(width);
+            cfg.window_height = Some(height);
+            cfg.window_x = x;
+            cfg.window_y = y;
+        });
+    }
+
     fn open_or_focus_window(&mut self) -> Task<Message> {
         if let Some(id) = self.window_id {
             return window::gain_focus(id);
         }
-        let (id, task) = window::open(Self::main_window_settings());
+        let (id, task) = window::open(Self::main_window_settings_for(&self.config));
         self.window_id = Some(id);
         task.map(Message::WindowOpened)
     }
 
     pub fn boot(boot: AppBoot) -> (Self, Task<Message>) {
         let mut app = Self::new(boot.connections, boot.config);
+        app.credential_profiles = boot.credential_profiles;
         app.tray_rx = boot.tray_rx;
         app.system_dark = boot.system_dark;
 
@@ -358,7 +457,9 @@ impl VerApp {
         let open_task = app.open_or_focus_window();
         let mut tasks = vec![open_task, system::theme().map(Message::SystemThemeChanged)];
 
-        app.trigger_probes();
+        if app.config.probe_on_startup {
+            app.trigger_probes();
+        }
         if app.config.check_updates_on_startup {
             tasks.push(app.updates.update(UpdateAction::Check));
         }
@@ -507,6 +608,7 @@ impl VerApp {
                 }
             }
             Departure::Quit => {
+                self.persist_window_geometry();
                 self.shutdown_all_sessions();
                 iced::exit()
             }
@@ -609,7 +711,10 @@ impl VerApp {
         tray::update_launch_menu(&self.config, &self.connections);
 
         let message = format!("Saved '{}'", updated.name);
-        let secret_task = if updated.protocol != Protocol::Ssh && editor.password_loaded {
+        let secret_task = if updated.protocol != Protocol::Ssh
+            && updated.credential_profile_id.is_none()
+            && editor.password_loaded
+        {
             update_keyring_password(updated.id.clone(), editor.password.clone())
         } else {
             Task::none()
@@ -622,7 +727,14 @@ impl VerApp {
     }
 
     fn duplicate_selected(&mut self) -> Task<Message> {
-        let Some(mut copy) = self.selected_connection().cloned() else {
+        let Some(id) = self.selected_id.clone() else {
+            return Task::none();
+        };
+        self.duplicate_connection_by_id(&id)
+    }
+
+    fn duplicate_connection_by_id(&mut self, conn_id: &str) -> Task<Message> {
+        let Some(mut copy) = self.connections.iter().find(|c| c.id == conn_id).cloned() else {
             return Task::none();
         };
         copy.id = uuid::Uuid::new_v4().to_string();
@@ -717,10 +829,115 @@ impl VerApp {
         };
     }
 
+    fn resolve_connection_credentials(&self, conn: &Connection) -> Connection {
+        let profile = conn
+            .credential_profile_id
+            .as_deref()
+            .and_then(|id| self.credential_profiles.iter().find(|p| p.id == id));
+        conn.resolved_with_profile(profile)
+    }
+
+    fn preferred_terminal(&self) -> Option<&str> {
+        let trimmed = self.config.preferred_terminal.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
+
+    fn load_credential_profile_password(&mut self, profile_id: String) -> Task<Message> {
+        self.credential_password_gen = self.credential_password_gen.wrapping_add(1);
+        let generation = self.credential_password_gen;
+        let key = credential_keyring_key(&profile_id);
+        Task::perform(
+            async move {
+                let res = secrets::get_password(&key)
+                    .await
+                    .map_err(|e| format!("{:#}", e));
+                (profile_id, generation, res)
+            },
+            |(profile_id, generation, result)| Message::CredentialPasswordLoaded {
+                profile_id,
+                generation,
+                result,
+            },
+        )
+    }
+
+    fn send_wol_for_connection(&mut self, conn: Connection) -> Task<Message> {
+        let mac = conn.mac_address.trim().to_string();
+        if mac.is_empty() {
+            return self.push_toast("No Wake-on-LAN MAC address configured", true);
+        }
+        match network::send_wol(&mac) {
+            Ok(()) => {
+                let target = ProbeTarget::new(&conn);
+                if target.endpoint != (conn.host.clone(), conn.resolve_port()) {
+                    return self.push_toast(
+                        "Wake packet sent. The SSH gateway cannot confirm that the host woke up.",
+                        false,
+                    );
+                }
+                let conn_name = conn.name.clone();
+                let (probe_host, probe_port) = target.endpoint.clone();
+                if self.connections.iter().any(|c| target.matches(c)) {
+                    self.host_statuses
+                        .insert(target.id.clone(), HostStatus::Probing);
+                }
+                let toast = self.push_toast(
+                    format!(
+                        "Sent Wake-on-LAN to {} — polling {} for 30s…",
+                        mac, conn_name
+                    ),
+                    false,
+                );
+                let poll_task = Task::perform(
+                    async move {
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                        let mut last = HostStatus::Offline {
+                            reason: "Did not respond within 30s".to_string(),
+                        };
+                        while tokio::time::Instant::now() < deadline {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            let status = probe_host_async(
+                                probe_host.clone(),
+                                probe_port,
+                                Duration::from_millis(1200),
+                            )
+                            .await;
+                            if status.is_online() {
+                                last = status;
+                                break;
+                            }
+                            last = status;
+                        }
+                        (target, conn_name, last)
+                    },
+                    |(target, conn_name, status)| Message::WolPollFinished {
+                        target,
+                        conn_name,
+                        status,
+                    },
+                );
+                Task::batch([toast, poll_task])
+            }
+            Err(err) => self.push_toast(format!("Wake-on-LAN failed: {}", err), true),
+        }
+    }
+
     fn retry_session(&mut self, id: &str) -> Task<Message> {
         self.failed_sessions.remove(id);
         if let Some(editor) = self.editor.as_ref().filter(|ed| ed.connection.id == id) {
-            return self.launch_connection(editor.connection.clone(), editor.password.clone());
+            let conn = editor.connection.clone();
+            if conn
+                .credential_profile_id
+                .as_deref()
+                .is_some_and(|pid| self.credential_profiles.iter().any(|p| p.id == pid))
+            {
+                return self.begin_launch_saved(conn);
+            }
+            return self.launch_connection(conn, editor.password.clone());
         }
         self.launch_saved_by_id(id)
     }
@@ -736,15 +953,22 @@ impl VerApp {
         if conn.protocol == Protocol::Ssh {
             return self.launch_connection(conn, String::new());
         }
-        // If this connection is currently open in the editor with a loaded password, use it directly.
-        if let Some(ed) = &self.editor {
-            if ed.connection.id == conn.id && ed.password_loaded {
-                return self.launch_connection(conn, ed.password.clone());
+        let uses_profile = conn
+            .credential_profile_id
+            .as_deref()
+            .is_some_and(|pid| self.credential_profiles.iter().any(|p| p.id == pid));
+        // If using per-connection credentials and already loaded in editor, use directly.
+        if !uses_profile {
+            if let Some(ed) = &self.editor {
+                if ed.connection.id == conn.id && ed.password_loaded {
+                    return self.launch_connection(conn, ed.password.clone());
+                }
             }
         }
+        let keyring_key = conn.password_keyring_key(&self.credential_profiles);
         Task::perform(
             async move {
-                let res = secrets::get_password(&conn.id)
+                let res = secrets::get_password(&keyring_key)
                     .await
                     .map_err(|e| format!("{:#}", e));
                 (conn, res)
@@ -770,7 +994,8 @@ impl VerApp {
     fn launch_connection(&mut self, conn: Connection, pass: String) -> Task<Message> {
         if matches!(conn.protocol, Protocol::Rdp | Protocol::Xrdp) && pass.is_empty() {
             let is_saved = self.connections.iter().any(|c| c.id == conn.id);
-            let prompt = CredentialsPrompt::new(conn, is_saved);
+            let resolved = self.resolve_connection_credentials(&conn);
+            let prompt = CredentialsPrompt::new(resolved, is_saved);
             let focus_id = prompt.initial_focus_id();
             self.modal = Some(ActiveModal::Credentials(Box::new(prompt)));
             return operation::focus(focus_id);
@@ -779,6 +1004,7 @@ impl VerApp {
     }
 
     fn launch_connection_now(&mut self, conn: Connection, pass: String) -> Task<Message> {
+        let conn = self.resolve_connection_credentials(&conn);
         self.failed_sessions.remove(&conn.id);
         if self.active_sessions.contains_key(&conn.id) {
             self.right_pane = RightPane::Session(conn.id.clone());
@@ -828,7 +1054,7 @@ impl VerApp {
             return Task::batch([toast, tunnel_task]);
         }
 
-        match session::launch_viewer(&conn, &pass) {
+        match session::launch_viewer_with_terminal(&conn, &pass, self.preferred_terminal()) {
             Ok(child) => self.attach_started_session(child, None, conn),
             Err(err) => self.record_failed_session(conn.id, conn.name, err.clone(), err),
         }
@@ -875,17 +1101,19 @@ impl VerApp {
                 Task::none()
             }
             Message::WindowClosed(id) => {
+                self.persist_window_geometry();
                 if self.window_id == Some(id) {
                     self.window_id = None;
                 }
-                if !tray::is_available() {
+                if !tray::is_available() || !self.config.close_to_tray {
                     self.shutdown_all_sessions();
                     return iced::exit();
                 }
                 Task::none()
             }
             Message::WindowCloseRequested(id) => {
-                if tray::is_available() {
+                self.persist_window_geometry();
+                if tray::is_available() && self.config.close_to_tray {
                     if self.window_id == Some(id) {
                         self.window_id = None;
                     }
@@ -893,6 +1121,20 @@ impl VerApp {
                 } else {
                     self.navigate(Departure::Quit)
                 }
+            }
+            Message::WindowResized(id, size) => {
+                if self.window_id.is_none() || self.window_id == Some(id) {
+                    self.window_size = size;
+                }
+                Task::none()
+            }
+            Message::WindowMoved(point) => {
+                self.window_position = Some(point);
+                Task::none()
+            }
+            Message::CursorMoved(point) => {
+                self.cursor_position = point;
+                Task::none()
             }
             Message::DragWindow => {
                 if let Some(id) = self.window_id {
@@ -945,6 +1187,10 @@ impl VerApp {
                 self.trigger_probes();
                 self.push_toast("Refreshing host reachability…", false)
             }
+            Message::ScheduledProbe => {
+                self.trigger_probes();
+                Task::none()
+            }
             Message::ProbeUpdate(target, status) => {
                 if self.connections.iter().any(|c| target.matches(c)) {
                     self.host_statuses.insert(target.id, status);
@@ -993,6 +1239,34 @@ impl VerApp {
                             }
                             Err(err) => {
                                 ed.password_load_failed = true;
+                                return self
+                                    .push_toast(format!("Keyring read failed: {}", err), true);
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::CredentialPasswordLoaded {
+                profile_id,
+                generation,
+                result,
+            } => {
+                if generation != self.credential_password_gen {
+                    return Task::none();
+                }
+                if let Some(ActiveModal::CredentialProfiles(ref mut dlg)) = self.modal {
+                    if dlg.selected_id.as_deref() == Some(profile_id.as_str())
+                        && !dlg.password_loaded
+                    {
+                        match result {
+                            Ok(opt) => {
+                                dlg.password = opt.unwrap_or_default();
+                                dlg.password_loaded = true;
+                                dlg.password_load_failed = false;
+                            }
+                            Err(err) => {
+                                dlg.password_load_failed = true;
                                 return self
                                     .push_toast(format!("Keyring read failed: {}", err), true);
                             }
@@ -1092,14 +1366,56 @@ impl VerApp {
             },
             Message::Sidebar(msg) => match msg {
                 SidebarMessage::SearchChanged(q) => {
+                    self.context_menu = None;
                     self.search_query = q;
                     Task::none()
                 }
                 SidebarMessage::Refresh => self.update(Message::RefreshProbes),
+                SidebarMessage::ProtocolFilterChanged(proto) => {
+                    self.context_menu = None;
+                    self.sidebar_filter.protocol = proto;
+                    Task::none()
+                }
+                SidebarMessage::ToggleOnlineOnly => {
+                    self.context_menu = None;
+                    self.sidebar_filter.online_only = !self.sidebar_filter.online_only;
+                    Task::none()
+                }
+                SidebarMessage::ResetFilters => {
+                    self.context_menu = None;
+                    self.search_query.clear();
+                    self.sidebar_filter = SidebarFilter::default();
+                    Task::none()
+                }
+                SidebarMessage::ToggleGroup(group) => {
+                    self.context_menu = None;
+                    if let Err(err) = storage::update_config(&mut self.config, |cfg| {
+                        cfg.toggle_group_collapsed(&group);
+                    }) {
+                        return self
+                            .push_toast(format!("Could not save sidebar state: {:#}", err), true);
+                    }
+                    Task::none()
+                }
+                SidebarMessage::OpenContextMenu(conn_id) => {
+                    if self.connections.iter().any(|c| c.id == conn_id) {
+                        self.context_menu = Some(ContextMenuState {
+                            conn_id,
+                            position: self.cursor_position,
+                        });
+                    }
+                    Task::none()
+                }
                 SidebarMessage::SelectFirst => {
-                    let first = sidebar::visible_connections(&self.connections, &self.search_query)
-                        .first()
-                        .map(|c| c.id.clone());
+                    self.context_menu = None;
+                    let first = sidebar::visible_connections_filtered(
+                        &self.connections,
+                        &self.search_query,
+                        self.sidebar_filter,
+                        &self.host_statuses,
+                    )
+                    .first()
+                    .map(|c| c.id.clone());
                     match first {
                         Some(id) => self.navigate(Departure::Select(id)),
                         None => Task::none(),
@@ -1109,16 +1425,65 @@ impl VerApp {
                     self.search_query.clear();
                     Task::none()
                 }
-                SidebarMessage::Select(id) => self.navigate(Departure::Select(id)),
+                SidebarMessage::Select(id) => {
+                    self.context_menu = None;
+                    self.navigate(Departure::Select(id))
+                }
                 SidebarMessage::Connect(id) => {
+                    self.context_menu = None;
                     if self.modal.is_some() || self.selected_id.as_ref() != Some(&id) {
                         return Task::none();
                     }
                     self.connect_selected()
                 }
-                SidebarMessage::TogglePin(id) => self.toggle_pin(id),
-                SidebarMessage::NewConnection => self.navigate(Departure::New),
+                SidebarMessage::TogglePin(id) => {
+                    self.context_menu = None;
+                    self.toggle_pin(id)
+                }
+                SidebarMessage::NewConnection => {
+                    self.context_menu = None;
+                    self.navigate(Departure::New)
+                }
             },
+            Message::ContextMenu(action) => {
+                self.context_menu = None;
+                match action {
+                    ContextMenuAction::Close => Task::none(),
+                    ContextMenuAction::Connect(id) => self.launch_saved_by_id(&id),
+                    ContextMenuAction::TogglePin(id) => self.toggle_pin(id),
+                    ContextMenuAction::WakeOnLan(id) => {
+                        match self.connections.iter().find(|c| c.id == id).cloned() {
+                            Some(conn) => self.send_wol_for_connection(conn),
+                            None => Task::none(),
+                        }
+                    }
+                    ContextMenuAction::CopyHost(id) => {
+                        let Some(conn) = self.connections.iter().find(|c| c.id == id) else {
+                            return Task::none();
+                        };
+                        let host_str = if conn.host.trim().is_empty() {
+                            return self.push_toast("Connection has no host configured", true);
+                        } else {
+                            format_host_port(&conn.host, conn.resolve_port())
+                        };
+                        Task::batch([
+                            clipboard::write(host_str.clone()),
+                            self.push_toast(format!("Copied {host_str}"), false),
+                        ])
+                    }
+                    ContextMenuAction::Duplicate(id) => self.duplicate_connection_by_id(&id),
+                    ContextMenuAction::Delete(id) => {
+                        if let Some(conn) = self.connections.iter().find(|c| c.id == id) {
+                            self.modal = Some(ActiveModal::ConfirmDelete {
+                                conn_id: conn.id.clone(),
+                                conn_name: conn.name.clone(),
+                            });
+                            return operate(focusable::unfocus());
+                        }
+                        Task::none()
+                    }
+                }
+            }
             Message::Editor(msg) => match msg {
                 EditorMessage::CancelDraft => self.navigate(Departure::CancelDraft),
                 EditorMessage::Save => self.save_current_editor(),
@@ -1131,8 +1496,18 @@ impl VerApp {
                         return Task::none();
                     }
                     let conn = ed.connection.clone();
+                    if conn
+                        .credential_profile_id
+                        .as_deref()
+                        .is_some_and(|pid| self.credential_profiles.iter().any(|p| p.id == pid))
+                    {
+                        return self.begin_launch_saved(conn);
+                    }
                     let pass = ed.password.clone();
                     self.launch_connection(conn, pass)
+                }
+                EditorMessage::ManageCredentialProfiles => {
+                    self.update(Message::OpenModal(ModalKind::CredentialProfiles))
                 }
                 EditorMessage::ViewSession => {
                     if let Some(ed) = &self.editor {
@@ -1158,59 +1533,7 @@ impl VerApp {
                     let Some(conn) = self.editor.as_ref().map(|e| e.connection.clone()) else {
                         return Task::none();
                     };
-                    let mac = conn.mac_address.trim().to_string();
-                    match network::send_wol(&mac) {
-                        Ok(()) => {
-                            let target = ProbeTarget::new(&conn);
-                            if target.endpoint != (conn.host.clone(), conn.resolve_port()) {
-                                return self.push_toast("Wake packet sent. The SSH gateway cannot confirm that the host woke up.", false);
-                            }
-                            let conn_name = conn.name.clone();
-                            let (probe_host, probe_port) = target.endpoint.clone();
-                            if self.connections.iter().any(|c| target.matches(c)) {
-                                self.host_statuses
-                                    .insert(target.id.clone(), HostStatus::Probing);
-                            }
-                            let toast = self.push_toast(
-                                format!(
-                                    "Sent Wake-on-LAN to {} — polling {} for 30s…",
-                                    mac, conn_name
-                                ),
-                                false,
-                            );
-                            let poll_task = Task::perform(
-                                async move {
-                                    let deadline =
-                                        tokio::time::Instant::now() + Duration::from_secs(30);
-                                    let mut last = HostStatus::Offline {
-                                        reason: "Did not respond within 30s".to_string(),
-                                    };
-                                    while tokio::time::Instant::now() < deadline {
-                                        tokio::time::sleep(Duration::from_secs(2)).await;
-                                        let status = probe_host_async(
-                                            probe_host.clone(),
-                                            probe_port,
-                                            Duration::from_millis(1200),
-                                        )
-                                        .await;
-                                        if status.is_online() {
-                                            last = status;
-                                            break;
-                                        }
-                                        last = status;
-                                    }
-                                    (target, conn_name, last)
-                                },
-                                |(target, conn_name, status)| Message::WolPollFinished {
-                                    target,
-                                    conn_name,
-                                    status,
-                                },
-                            );
-                            Task::batch([toast, poll_task])
-                        }
-                        Err(err) => self.push_toast(format!("Wake-on-LAN failed: {}", err), true),
-                    }
+                    self.send_wol_for_connection(conn)
                 }
                 EditorMessage::BrowseRdpSharedFolder => BrowseTarget::RdpSharedFolder.pick(),
                 EditorMessage::BrowseSshIdentityFile => BrowseTarget::SshIdentityFile.pick(),
@@ -1225,17 +1548,28 @@ impl VerApp {
                 }
             },
             Message::BrowseResult { target, path } => {
-                if let (Some(ed), Some(p)) = (self.editor.as_mut(), path) {
+                if let Some(p) = path {
                     let s = p.to_string_lossy().to_string();
                     match target {
                         BrowseTarget::RdpSharedFolder => {
-                            ed.apply(EditorMessage::RdpSharedFolderChanged(s));
+                            if let Some(ed) = self.editor.as_mut() {
+                                ed.apply(EditorMessage::RdpSharedFolderChanged(s));
+                            }
                         }
                         BrowseTarget::SshIdentityFile => {
-                            ed.apply(EditorMessage::SshIdentityFileChanged(s));
+                            if let Some(ed) = self.editor.as_mut() {
+                                ed.apply(EditorMessage::SshIdentityFileChanged(s));
+                            }
                         }
                         BrowseTarget::SshTunnelIdentityFile => {
-                            ed.apply(EditorMessage::SshTunnelIdentityFileChanged(s));
+                            if let Some(ed) = self.editor.as_mut() {
+                                ed.apply(EditorMessage::SshTunnelIdentityFileChanged(s));
+                            }
+                        }
+                        BrowseTarget::CredentialSshIdentityFile => {
+                            if let Some(ActiveModal::CredentialProfiles(ref mut dlg)) = self.modal {
+                                dlg.apply(CredentialProfilesMessage::SshIdentityFileChanged(s));
+                            }
                         }
                     }
                 }
@@ -1293,12 +1627,30 @@ impl VerApp {
                 }
             },
             Message::OpenModal(kind) => {
+                self.context_menu = None;
                 match kind {
                     ModalKind::QuickConnect => {
                         self.modal = Some(ActiveModal::QuickConnect(QuickConnectDialog::new(
                             self.config.default_protocol,
                         )));
                         return operation::focus(quick_connect::target_input_id());
+                    }
+                    ModalKind::CredentialProfiles => {
+                        let initial_id = self
+                            .editor
+                            .as_ref()
+                            .and_then(|e| e.connection.credential_profile_id.as_deref());
+                        let dlg =
+                            CredentialProfilesDialog::open(&self.credential_profiles, initial_id);
+                        let load_id = dlg.selected_id.clone();
+                        self.modal = Some(ActiveModal::CredentialProfiles(dlg));
+                        let unfocus = operate(focusable::unfocus());
+                        return match load_id {
+                            Some(pid) => {
+                                Task::batch([unfocus, self.load_credential_profile_password(pid)])
+                            }
+                            None => unfocus,
+                        };
                     }
                     ModalKind::Discovery => {
                         let mut state = DiscoveryModalState::open();
@@ -1426,35 +1778,65 @@ impl VerApp {
 
                     let mut tasks = Vec::new();
                     if prompt.remember && prompt.is_saved_connection {
-                        let apply_login = |target: &mut Connection| {
-                            target.username.clone_from(&conn.username);
-                            target
-                                .advanced_settings
-                                .rdp_domain
-                                .clone_from(&conn.advanced_settings.rdp_domain);
-                        };
-                        if let Err(err) =
-                            storage::update_connections(&mut self.connections, |list| {
-                                if let Some(existing) = list.iter_mut().find(|c| c.id == conn.id) {
-                                    apply_login(existing);
-                                }
-                            })
-                        {
-                            tasks.push(self.push_toast(
-                                format!("Could not save credentials: {:#}", err),
-                                true,
-                            ));
-                        }
-                        if let Some(ed) = self.editor.as_mut() {
-                            if ed.connection.id == conn.id {
-                                apply_login(&mut ed.connection);
-                                ed.password = pass.clone();
-                                ed.password_loaded = true;
-                                ed.password_load_failed = false;
+                        let linked_profile_id = conn
+                            .credential_profile_id
+                            .clone()
+                            .filter(|pid| self.credential_profiles.iter().any(|p| &p.id == pid));
+                        if let Some(pid) = linked_profile_id {
+                            if let Err(err) =
+                                storage::update_credentials(&mut self.credential_profiles, |list| {
+                                    if let Some(profile) = list.iter_mut().find(|p| p.id == pid) {
+                                        profile.username.clone_from(&conn.username);
+                                        profile
+                                            .rdp_domain
+                                            .clone_from(&conn.advanced_settings.rdp_domain);
+                                    }
+                                })
+                            {
+                                tasks.push(self.push_toast(
+                                    format!("Could not save credential profile: {:#}", err),
+                                    true,
+                                ));
                             }
-                        }
-                        if !pass.is_empty() {
-                            tasks.push(update_keyring_password(conn.id.clone(), pass.clone()));
+                            if !pass.is_empty() {
+                                tasks.push(update_keyring_password(
+                                    credential_keyring_key(&pid),
+                                    pass.clone(),
+                                ));
+                            }
+                        } else {
+                            let apply_login = |target: &mut Connection| {
+                                target.username.clone_from(&conn.username);
+                                target
+                                    .advanced_settings
+                                    .rdp_domain
+                                    .clone_from(&conn.advanced_settings.rdp_domain);
+                            };
+                            if let Err(err) =
+                                storage::update_connections(&mut self.connections, |list| {
+                                    if let Some(existing) =
+                                        list.iter_mut().find(|c| c.id == conn.id)
+                                    {
+                                        apply_login(existing);
+                                    }
+                                })
+                            {
+                                tasks.push(self.push_toast(
+                                    format!("Could not save credentials: {:#}", err),
+                                    true,
+                                ));
+                            }
+                            if let Some(ed) = self.editor.as_mut() {
+                                if ed.connection.id == conn.id {
+                                    apply_login(&mut ed.connection);
+                                    ed.password = pass.clone();
+                                    ed.password_loaded = true;
+                                    ed.password_load_failed = false;
+                                }
+                            }
+                            if !pass.is_empty() {
+                                tasks.push(update_keyring_password(conn.id.clone(), pass.clone()));
+                            }
                         }
                     }
 
@@ -1464,6 +1846,132 @@ impl VerApp {
                 other => {
                     if let Some(ActiveModal::Credentials(prompt)) = &mut self.modal {
                         prompt.apply(other);
+                    }
+                    Task::none()
+                }
+            },
+            Message::CredentialProfiles(msg) => match msg {
+                CredentialProfilesMessage::Close => self.update(Message::CloseModal),
+                CredentialProfilesMessage::BrowseSshIdentityFile => {
+                    BrowseTarget::CredentialSshIdentityFile.pick()
+                }
+                CredentialProfilesMessage::NewProfile => {
+                    if let Some(ActiveModal::CredentialProfiles(ref mut dlg)) = self.modal {
+                        dlg.start_new();
+                    }
+                    Task::none()
+                }
+                CredentialProfilesMessage::Select(id) => {
+                    let Some(profile) = self
+                        .credential_profiles
+                        .iter()
+                        .find(|p| p.id == id)
+                        .cloned()
+                    else {
+                        return Task::none();
+                    };
+                    if let Some(ActiveModal::CredentialProfiles(ref mut dlg)) = self.modal {
+                        dlg.load_profile(&profile);
+                    }
+                    self.load_credential_profile_password(id)
+                }
+                CredentialProfilesMessage::Save => {
+                    let Some(ActiveModal::CredentialProfiles(ref mut dlg)) = self.modal else {
+                        return Task::none();
+                    };
+                    if let Err(err) = dlg.draft.validate() {
+                        dlg.error = Some(err);
+                        return Task::none();
+                    }
+                    let mut saved = dlg.draft.clone();
+                    saved.sanitize();
+                    if let Err(err) =
+                        storage::update_credentials(&mut self.credential_profiles, |list| {
+                            if let Some(existing) = list.iter_mut().find(|p| p.id == saved.id) {
+                                *existing = saved.clone();
+                            } else {
+                                list.push(saved.clone());
+                            }
+                        })
+                    {
+                        dlg.error = Some(format!("Failed to save profile: {:#}", err));
+                        return Task::none();
+                    }
+                    let secret_task = if dlg.password_loaded {
+                        update_keyring_password(saved.keyring_key(), dlg.password.clone())
+                    } else {
+                        Task::none()
+                    };
+                    dlg.selected_id = Some(saved.id.clone());
+                    dlg.draft = saved.clone();
+                    dlg.is_new = false;
+                    dlg.is_dirty = false;
+                    dlg.error = None;
+                    Task::batch([
+                        self.push_toast(
+                            format!("Saved credential profile '{}'", saved.name),
+                            false,
+                        ),
+                        secret_task,
+                    ])
+                }
+                CredentialProfilesMessage::Delete(id) => {
+                    let removed_name = self
+                        .credential_profiles
+                        .iter()
+                        .find(|p| p.id == id)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_default();
+                    if let Err(err) =
+                        storage::update_credentials(&mut self.credential_profiles, |list| {
+                            list.retain(|p| p.id != id);
+                        })
+                    {
+                        return self.push_toast(
+                            format!("Failed to delete credential profile: {:#}", err),
+                            true,
+                        );
+                    }
+                    let has_refs = self
+                        .connections
+                        .iter()
+                        .any(|c| c.credential_profile_id.as_deref() == Some(id.as_str()));
+                    if has_refs {
+                        let _ = storage::update_connections(&mut self.connections, |list| {
+                            for conn in list.iter_mut() {
+                                if conn.credential_profile_id.as_deref() == Some(id.as_str()) {
+                                    conn.credential_profile_id = None;
+                                }
+                            }
+                        });
+                    }
+                    if let Some(ed) = self.editor.as_mut() {
+                        if ed.connection.credential_profile_id.as_deref() == Some(id.as_str()) {
+                            ed.connection.credential_profile_id = None;
+                        }
+                    }
+                    let next_id = self.credential_profiles.first().map(|p| p.id.clone());
+                    if let Some(ActiveModal::CredentialProfiles(ref mut dlg)) = self.modal {
+                        *dlg = CredentialProfilesDialog::open(
+                            &self.credential_profiles,
+                            next_id.as_deref(),
+                        );
+                    }
+                    let mut tasks = vec![
+                        update_keyring_password(credential_keyring_key(&id), String::new()),
+                        self.push_toast(
+                            format!("Deleted credential profile '{}'", removed_name),
+                            false,
+                        ),
+                    ];
+                    if let Some(pid) = next_id {
+                        tasks.push(self.load_credential_profile_password(pid));
+                    }
+                    Task::batch(tasks)
+                }
+                other => {
+                    if let Some(ActiveModal::CredentialProfiles(ref mut dlg)) = self.modal {
+                        dlg.apply(other);
                     }
                     Task::none()
                 }
@@ -1742,6 +2250,9 @@ impl VerApp {
             Message::Preferences(msg) => {
                 let result = match msg {
                     PreferencesMessage::Close => return self.update(Message::CloseModal),
+                    PreferencesMessage::ManageCredentials => {
+                        return self.update(Message::OpenModal(ModalKind::CredentialProfiles))
+                    }
                     PreferencesMessage::Updates => {
                         return self.update(Message::OpenModal(ModalKind::About))
                     }
@@ -1759,6 +2270,22 @@ impl VerApp {
                     PreferencesMessage::DefaultVncColorChanged(level) => {
                         storage::update_config(&mut self.config, |c| {
                             c.default_vnc_color_level = level
+                        })
+                    }
+                    PreferencesMessage::PreferredTerminalChanged(choice) => {
+                        storage::update_config(&mut self.config, |c| {
+                            c.preferred_terminal = choice.as_config_str().into()
+                        })
+                    }
+                    PreferencesMessage::CloseToTrayToggled(enabled) => {
+                        storage::update_config(&mut self.config, |c| c.close_to_tray = enabled)
+                    }
+                    PreferencesMessage::ProbeOnStartupToggled(enabled) => {
+                        storage::update_config(&mut self.config, |c| c.probe_on_startup = enabled)
+                    }
+                    PreferencesMessage::ProbeIntervalChanged(interval) => {
+                        storage::update_config(&mut self.config, |c| {
+                            c.probe_interval_secs = interval.as_secs()
                         })
                     }
                 };
@@ -1803,7 +2330,10 @@ impl VerApp {
             }
             Message::Shortcut(action) => match action {
                 ShortcutAction::Escape => {
-                    self.update(Message::Sidebar(SidebarMessage::ClearSearch))
+                    if self.context_menu.take().is_some() {
+                        return Task::none();
+                    }
+                    self.update(Message::Sidebar(SidebarMessage::ResetFilters))
                 }
                 ShortcutAction::QuickConnect => {
                     self.update(Message::OpenModal(ModalKind::QuickConnect))
@@ -1815,8 +2345,12 @@ impl VerApp {
                 ShortcutAction::FocusNext => operation::focus_next(),
                 ShortcutAction::FocusPrevious => operation::focus_previous(),
                 ShortcutAction::SelectPrev | ShortcutAction::SelectNext => {
-                    let visible =
-                        sidebar::visible_connections(&self.connections, &self.search_query);
+                    let visible = sidebar::visible_connections_filtered(
+                        &self.connections,
+                        &self.search_query,
+                        self.sidebar_filter,
+                        &self.host_statuses,
+                    );
                     if visible.is_empty() {
                         return Task::none();
                     }
@@ -1881,14 +2415,18 @@ impl VerApp {
         let mut subs = vec![
             window::close_requests().map(Message::WindowCloseRequested),
             window::close_events().map(Message::WindowClosed),
+            window::resize_events().map(|(id, size)| Message::WindowResized(id, size)),
             system::theme_changes().map(Message::SystemThemeChanged),
-            event::listen_with(|evt, status, _win| {
-                let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = evt
-                else {
-                    return None;
-                };
-                map_shortcut(&key, modifiers, status == event::Status::Captured)
-                    .map(Message::Shortcut)
+            event::listen_with(|evt, status, _win| match evt {
+                Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                    map_shortcut(&key, modifiers, status == event::Status::Captured)
+                        .map(Message::Shortcut)
+                }
+                Event::Window(window::Event::Moved(pos)) => Some(Message::WindowMoved(pos)),
+                Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                    Some(Message::CursorMoved(position))
+                }
+                _ => None,
             }),
             channel_subscription("ver_session_bus", self.session_rx.clone())
                 .map(Message::SessionEvent),
@@ -1897,6 +2435,13 @@ impl VerApp {
             channel_subscription("ver_probe_bus", self.probe_rx.clone())
                 .map(|(target, status)| Message::ProbeUpdate(target, status)),
         ];
+
+        if self.config.probe_interval_secs > 0 {
+            subs.push(
+                iced::time::every(Duration::from_secs(self.config.probe_interval_secs))
+                    .map(|_| Message::ScheduledProbe),
+            );
+        }
 
         if let Some(tray_rx) = &self.tray_rx {
             subs.push(channel_subscription("ver_tray_bus", tray_rx.clone()).map(Message::Tray));
@@ -1922,10 +2467,10 @@ impl VerApp {
         .on_press(Message::DragWindow)
         .on_double_click(Message::ToggleMaximizeWindow);
 
-        let close_tip = if tray::is_available() {
+        let close_tip = if tray::is_available() && self.config.close_to_tray {
             "Hide to Tray"
         } else {
-            "Close"
+            "Quit"
         };
         let window_controls = row![
             icon_button_with_tip(
@@ -1976,6 +2521,11 @@ impl VerApp {
                 ),
                 container(rule::vertical(1)).height(20).padding([0, 5]),
                 toolbar_icon_button(
+                    IconKind::Key,
+                    "Shared Credential Profiles",
+                    Message::OpenModal(ModalKind::CredentialProfiles),
+                ),
+                toolbar_icon_button(
                     IconKind::Settings,
                     "Preferences (Ctrl+,)",
                     Message::OpenModal(ModalKind::Preferences),
@@ -2024,6 +2574,8 @@ impl VerApp {
             &self.connections,
             self.selected_id.as_deref(),
             &self.search_query,
+            self.sidebar_filter,
+            &self.config.collapsed_groups,
             &self.host_statuses,
             &self.active_sessions,
             &self.failed_sessions,
@@ -2040,7 +2592,14 @@ impl VerApp {
                 } else if let Some(failed) = self.failed_sessions.get(id) {
                     session::view_failed_session(failed).map(Message::SessionView)
                 } else if let Some(ed) = &self.editor {
-                    ed.view(false, false).map(Message::Editor)
+                    ed.view_profile(
+                        false,
+                        false,
+                        &HostStatus::Unknown,
+                        self.selected_id.is_none(),
+                        &self.credential_profiles,
+                    )
+                    .map(Message::Editor)
                 } else {
                     self.view_welcome()
                 }
@@ -2054,8 +2613,14 @@ impl VerApp {
                         .filter(|saved| saved.probe_target() == ed.connection.probe_target())
                         .and_then(|saved| self.host_statuses.get(&saved.id))
                         .unwrap_or(&HostStatus::Unknown);
-                    ed.view_profile(is_active, is_pending, status, self.selected_id.is_none())
-                        .map(Message::Editor)
+                    ed.view_profile(
+                        is_active,
+                        is_pending,
+                        status,
+                        self.selected_id.is_none(),
+                        &self.credential_profiles,
+                    )
+                    .map(Message::Editor)
                 } else {
                     self.view_welcome()
                 }
@@ -2167,11 +2732,20 @@ impl VerApp {
 
         let mut layers: Vec<Element<'_, Message>> = vec![framed.into(), resize_overlay.into()];
 
+        if let Some(menu) = &self.context_menu {
+            if let Some(conn) = self.connections.iter().find(|c| c.id == menu.conn_id) {
+                layers.push(self.view_context_menu(conn, menu.position));
+            }
+        }
+
         let recent = recent_connections(&self.config, &self.connections);
         if let Some(modal) = &self.modal {
             let modal_el: Element<'_, Message> = match modal {
                 ActiveModal::QuickConnect(qc) => qc.view(recent).map(Message::QuickConnect),
                 ActiveModal::Credentials(cred) => cred.view().map(Message::Credentials),
+                ActiveModal::CredentialProfiles(cp) => cp
+                    .view(&self.credential_profiles, &self.connections)
+                    .map(Message::CredentialProfiles),
                 ActiveModal::Discovery(d) => d.view().map(Message::Discovery),
                 ActiveModal::Import(imp) => imp.view().map(Message::Import),
                 ActiveModal::Export(exp) => exp
@@ -2239,6 +2813,110 @@ impl VerApp {
         }
 
         stack(layers)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn view_context_menu<'a>(
+        &self,
+        conn: &'a Connection,
+        pos: iced::Point,
+    ) -> Element<'a, Message> {
+        let menu_item = |kind: IconKind, label: &'static str, action: ContextMenuAction| {
+            button(
+                row![icon(kind, 14.0), text(label).size(13)]
+                    .spacing(8)
+                    .align_y(Vertical::Center),
+            )
+            .on_press(Message::ContextMenu(action))
+            .padding([7, 10])
+            .width(Length::Fill)
+            .style(theme::ghost_button)
+        };
+
+        let mut items = column![
+            menu_item(
+                IconKind::Play,
+                "Connect",
+                ContextMenuAction::Connect(conn.id.clone()),
+            ),
+            menu_item(
+                IconKind::Pin,
+                if conn.pinned { "Unpin" } else { "Pin" },
+                ContextMenuAction::TogglePin(conn.id.clone()),
+            ),
+        ]
+        .spacing(2);
+
+        if !conn.mac_address.trim().is_empty() {
+            items = items.push(menu_item(
+                IconKind::Power,
+                "Wake-on-LAN",
+                ContextMenuAction::WakeOnLan(conn.id.clone()),
+            ));
+        }
+
+        if !conn.host.trim().is_empty() {
+            items = items.push(menu_item(
+                IconKind::Copy,
+                "Copy Host",
+                ContextMenuAction::CopyHost(conn.id.clone()),
+            ));
+        }
+
+        items = items
+            .push(menu_item(
+                IconKind::Plus,
+                "Duplicate",
+                ContextMenuAction::Duplicate(conn.id.clone()),
+            ))
+            .push(rule::horizontal(1))
+            .push(
+                button(
+                    row![icon(IconKind::Trash, 14.0), text("Delete").size(13)]
+                        .spacing(8)
+                        .align_y(Vertical::Center),
+                )
+                .on_press(Message::ContextMenu(ContextMenuAction::Delete(
+                    conn.id.clone(),
+                )))
+                .padding([7, 10])
+                .width(Length::Fill)
+                .style(theme::window_close_button),
+            );
+
+        let card = iced::widget::opaque(
+            container(items)
+                .width(Length::Fixed(184.0))
+                .padding(6)
+                .style(theme::context_menu_container),
+        );
+
+        let left = pos.x.clamp(8.0, (self.window_size.width - 196.0).max(8.0));
+        let top = pos
+            .y
+            .clamp(44.0, (self.window_size.height - 240.0).max(44.0));
+
+        let dismiss = mouse_area(
+            container(space().width(Length::Fill).height(Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .on_press(Message::ContextMenu(ContextMenuAction::Close))
+        .on_right_press(Message::ContextMenu(ContextMenuAction::Close));
+
+        let positioned = container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(iced::Padding {
+                top,
+                left,
+                right: 0.0,
+                bottom: 0.0,
+            });
+
+        stack![dismiss, positioned]
             .width(Length::Fill)
             .height(Length::Fill)
             .into()

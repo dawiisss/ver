@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Added
+- **Shared Credential Profiles**: Create reusable credential profiles (username, RDP domain, SSH identity key, and OS keyring password under `credential:<id>`) from the toolbar key button, **Preferences → Credential profiles**, or the connection editor's **Authentication** section. Updating a profile automatically updates every linked host.
+- **Preferences & Window Persistence**: Choose a preferred SSH terminal emulator, toggle **Close Window to System Tray**, enable or disable startup reachability probes, configure periodic background reachability probing (30s / 1m / 5m), and automatically persist and restore the main window size and position.
+- **Sidebar Organization, Notes & Tags**: Collapse and expand sidebar groups (persisted across restarts), filter by protocol (`All`, `RDP`, `SSH`, `VNC`, `SPICE`) or `Online` status, add comma-separated `#tags` and multi-line notes (all searchable in the sidebar), and right-click any sidebar row for a quick context menu (**Connect**, **Pin/Unpin**, **Wake-on-LAN**, **Copy Host**, **Duplicate**, **Delete**).
+
 ## [2.1.0] - 2026-12-27
 
 ### Added

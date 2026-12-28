@@ -7,7 +7,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::models::{sanitize_connections, AppConfig, Connection};
+use crate::models::{
+    sanitize_connections, sanitize_credential_profiles, AppConfig, Connection, CredentialProfile,
+};
 
 /// Returns the configuration directory path (`~/.config/ver` on Linux, `%APPDATA%\ver` on Windows).
 pub fn get_config_dir() -> Result<PathBuf> {
@@ -30,6 +32,11 @@ pub fn get_connections_file_path() -> Result<PathBuf> {
 /// Returns the full path to config.json (~/.config/ver/config.json).
 pub fn get_config_file_path() -> Result<PathBuf> {
     Ok(get_config_dir()?.join("config.json"))
+}
+
+/// Returns the full path to credentials.json (~/.config/ver/credentials.json).
+pub fn get_credentials_file_path() -> Result<PathBuf> {
+    Ok(get_config_dir()?.join("credentials.json"))
 }
 
 /// Helper function to format serializable data to JSON string with 4-space indentation.
@@ -254,6 +261,71 @@ pub fn update_config(config: &mut AppConfig, update: impl FnOnce(&mut AppConfig)
     save_config(&proposed)?;
     *config = proposed;
     Ok(())
+}
+
+/// Loads shared credential profiles from a specific path, skipping unreadable entries with backup.
+pub fn load_credentials_from_path(path: &Path) -> Result<Vec<CredentialProfile>> {
+    let entries: Vec<serde_json::Value> = load_json_or_default(path, "credentials")?;
+    let total = entries.len();
+    let mut profiles: Vec<CredentialProfile> = Vec::with_capacity(total);
+    for (index, entry) in entries.into_iter().enumerate() {
+        match serde_json::from_value(entry) {
+            Ok(profile) => profiles.push(profile),
+            Err(e) => eprintln!(
+                "Skipping credential profile {} in {:?}: {}",
+                index + 1,
+                path,
+                e
+            ),
+        }
+    }
+    if profiles.len() < total {
+        backup_corrupt_file(path);
+    }
+    sanitize_credential_profiles(&mut profiles);
+    Ok(profiles)
+}
+
+/// Saves shared credential profiles atomically using 4-space indentation.
+pub fn save_credentials_to_path(path: &Path, profiles: &[CredentialProfile]) -> Result<()> {
+    let mut ids = std::collections::HashSet::new();
+    anyhow::ensure!(
+        profiles.iter().all(|p| ids.insert(&p.id)),
+        "Credential profile IDs must be unique"
+    );
+    write_json_atomically(path, profiles)
+}
+
+/// Loads shared credential profiles from standard location (~/.config/ver/credentials.json).
+pub fn load_credentials() -> Result<Vec<CredentialProfile>> {
+    let path = get_credentials_file_path()?;
+    load_credentials_from_path(&path)
+}
+
+/// Saves shared credential profiles to standard location (~/.config/ver/credentials.json).
+pub fn save_credentials(profiles: &[CredentialProfile]) -> Result<()> {
+    let path = get_credentials_file_path()?;
+    save_credentials_to_path(&path, profiles)
+}
+
+/// Commit a proposed credential profile change only after it has been persisted.
+pub fn update_credentials_at_path<T>(
+    path: &Path,
+    profiles: &mut Vec<CredentialProfile>,
+    update: impl FnOnce(&mut Vec<CredentialProfile>) -> T,
+) -> Result<T> {
+    let mut proposed = profiles.clone();
+    let result = update(&mut proposed);
+    save_credentials_to_path(path, &proposed)?;
+    *profiles = proposed;
+    Ok(result)
+}
+
+pub fn update_credentials<T>(
+    profiles: &mut Vec<CredentialProfile>,
+    update: impl FnOnce(&mut Vec<CredentialProfile>) -> T,
+) -> Result<T> {
+    update_credentials_at_path(&get_credentials_file_path()?, profiles, update)
 }
 
 #[cfg(test)]
@@ -507,5 +579,35 @@ mod tests {
         // Other files can still be saved.
         let other = dir.path().join("other.json");
         save_connections_to_path(&other, &[Connection::default()]).unwrap();
+    }
+
+    #[test]
+    fn test_credentials_roundtrip_and_corrupt_entry_recovery() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("credentials.json");
+
+        let profiles = vec![CredentialProfile {
+            id: "11111111-1111-1111-1111-111111111111".into(),
+            name: "Corp AD".into(),
+            username: "admin".into(),
+            rdp_domain: "CORP".into(),
+            ssh_identity_file: "~/.ssh/id_ed25519".into(),
+        }];
+
+        save_credentials_to_path(&path, &profiles).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("password"));
+        let loaded = load_credentials_from_path(&path).unwrap();
+        assert_eq!(loaded, profiles);
+
+        let partial_path = dir.path().join("partial_credentials.json");
+        fs::write(
+            &partial_path,
+            r#"[{"id":"a","name":"Good","username":"alice"}, 123, {"id":"b","name":"Also Good"}]"#,
+        )
+        .unwrap();
+        let recovered = load_credentials_from_path(&partial_path).unwrap();
+        let names: Vec<&str> = recovered.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Good", "Also Good"]);
     }
 }

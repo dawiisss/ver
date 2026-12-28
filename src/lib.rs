@@ -16,7 +16,8 @@ pub use importers::{
     ImportConflictStrategy, ImporterError,
 };
 pub use models::{
-    format_host_port, AdvancedSettings, AppConfig, Connection, Protocol, VncColorLevel,
+    credential_keyring_key, format_host_port, format_tags, parse_tags_input, AdvancedSettings,
+    AppConfig, Connection, CredentialProfile, Protocol, VncColorLevel,
 };
 pub use prober::{
     probe_connections_batch, probe_host_async, probe_host_sync, spawn_batch_probe, HostStatus,
@@ -26,8 +27,9 @@ pub use secrets::{
     set_password_sync,
 };
 pub use storage::{
-    get_config_dir, get_config_file_path, get_connections_file_path, load_config,
-    load_config_from_path, load_connections, load_connections_from_path, save_config,
-    save_config_to_path, save_connections, save_connections_to_path, was_corrupt_backup_created,
-    was_corrupt_backup_failed,
+    get_config_dir, get_config_file_path, get_connections_file_path, get_credentials_file_path,
+    load_config, load_config_from_path, load_connections, load_connections_from_path,
+    load_credentials, load_credentials_from_path, save_config, save_config_to_path,
+    save_connections, save_connections_to_path, save_credentials, save_credentials_to_path,
+    was_corrupt_backup_created, was_corrupt_backup_failed,
 };
